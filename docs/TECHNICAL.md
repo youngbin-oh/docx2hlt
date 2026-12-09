@@ -361,8 +361,24 @@ not synthesized by hand:
    The default save type is already `*.HLT`, so NKEditor writes a real
    binary `.hlt` into the dialog's last-used folder (which can be
    another case's folder), and it is moved from there to the destination.
-   If the structured path fails for any reason it falls back to the
-   flat path below.
+   On a busy machine the dialog can take well over 12 s to finish
+   (the shell view first, the filename box seconds later); while a
+   half-built one is up the driver waits (up to 60 s) instead of posting
+   Save-As again. A second Save-As posted anyway stacks another dialog,
+   which is cancelled - clicking 저장 on it too used to write a second
+   copy (as `.HLT`, its default type) into its own last-used folder.
+   After every NKEditor step, files carrying the run's random stem
+   (`d2h` + 6 hex: `.hlt`, `.hbk`, `.rtf`) that landed anywhere but the
+   result are deleted from the folders a Save-As dialog defaults to
+   (Documents, Desktop, Downloads, `Data\Hlt`, the working and temp
+   folders, any folder a dialog showed), and so is NKEditor's own
+   `Temp\<time>_<stem>` import folder (the whole spec as `.hml`). The
+   converter's own `%TEMP%\d2h_img*` / `d2h_xml*` work folders (staged
+   TIFFs, the generated XML) are removed after each document.
+   If the structured path fails, the conversion fails: it no longer
+   falls back to the flat path below, which handed back a "일반 문서"
+   `.hlt` for a spec. A flat `.hlt` of such a document needs an explicit
+   `--kind=flat` (GUI: 문서 종류 → 일반 문서).
 
 NKEditor 6.3 is not single-instance: every launch is a separate process
 with its own window, even when the user already has NKEditor open. The

@@ -2912,6 +2912,7 @@ def convert_structured(src, dst, paras, imgfiles, kind='spec'):
     # `dst` afterwards
     stem = 'd2h' + os.urandom(3).hex()
     scratch = tempfile.mkdtemp(prefix='d2h_xml')
+    TEMP_DIRS.append(scratch)
     del SCRIPT_FIXED[:]
     if kind == 'opinion':
         xmlpath = build_opinion_xml(src, paras, scratch, imgfiles,
@@ -3149,6 +3150,7 @@ def convert_one(src, dst, kind=None):
     """Convert a single .docx to .hlt. Returns 0 on success.
     kind: forced document kind (KIND_LABEL key), None = detect."""
     imgdir = tempfile.mkdtemp(prefix='d2h_img')
+    TEMP_DIRS.append(imgdir)
     CHAR_REPORT.clear()
     del WARNINGS[:]
     del REVIEW_ISSUES[:]
@@ -3409,6 +3411,8 @@ def main():
         except Exception as e:
             print('FAILED %s: %r' % (src, e), file=sys.stderr)
             r = 1
+        finally:
+            remove_temp_dirs()
         if r:
             rc = r
         elif REVIEW_ISSUES:
@@ -3496,6 +3500,16 @@ def hidden_cleanup_report():
 
 UPDATE_MARK = 'KIPO 업데이트가 있습니다'
 LOG_FH = None
+# a run's work folders in %TEMP% (d2h_img*, d2h_xml*): the generated XML
+# holds the whole spec text and the staged TIFFs its drawings, so they are
+# removed after each document instead of piling up there
+TEMP_DIRS = []
+
+
+def remove_temp_dirs():
+    import shutil
+    while TEMP_DIRS:
+        shutil.rmtree(TEMP_DIRS.pop(), ignore_errors=True)
 
 
 class _Tee(object):

@@ -23,6 +23,7 @@ import ctypes
 import os
 import re
 import subprocess
+import tempfile
 import time
 from ctypes import wintypes
 
@@ -519,6 +520,84 @@ def _saveas_building(pid):
     return None
 
 
+def _cancel_other_saveas(pid, keep):
+    """Cancel every Save-As dialog of `pid` but `keep`. A SAVE_AS posted
+    again while the first dialog was still building stacks a second one;
+    clicking 저장 on that too (the save loops used to click every dialog)
+    wrote a second copy - as .HLT, its default type - into its last-used
+    folder (Documents, Desktop, ...). Returns how many were cancelled."""
+    n = 0
+    seen = set(_find_saveas_dialogs(pid))
+    b = _saveas_building(pid)
+    if b:
+        seen.add(b)
+    for d in seen:
+        if d == keep or not _user.IsWindow(d):
+            continue
+        cb = _find_button_text(d, ('취소', 'Cancel')) or _find_button_id(d, 2)
+        if cb:
+            _user.PostMessageW(cb, 0x00F5, 0, 0)     # BM_CLICK
+        else:
+            _user.PostMessageW(d, 0x0111, 2, 0)      # WM_COMMAND IDCANCEL
+        n += 1
+    if n:
+        _log('cancelled %d extra save-as dialog(s)' % n)
+    return n
+
+
+# folders a Save-As dialog of ours was seen in, for _sweep_strays
+_SEEN_DIRS = set()
+
+
+def _sweep_strays(base_name, since, keep=()):
+    """Delete copies of this run's output that landed anywhere but the
+    result: <base_name>.hlt/.hbk/.rtf (any case) written since `since` in
+    the folders a Save-As dialog may default to. base_name is the run's own
+    random stem (d2h + 6 hex), so nothing else can carry it. Runs after the
+    editor is gone, so no late write can follow."""
+    dirs = {NK_HLT_DIR, os.getcwd(), tempfile.gettempdir(),
+            os.path.expanduser('~\\Documents'),
+            os.path.expanduser('~\\Desktop'),
+            os.path.expanduser('~\\Downloads')} | _SEEN_DIRS
+    keep = {os.path.normcase(os.path.abspath(k)) for k in keep if k}
+    gone = []
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for f in names:
+            stem, ext = os.path.splitext(f)
+            if stem.lower() != base_name.lower() \
+                    or ext.lower() not in ('.hlt', '.hbk', '.rtf'):
+                continue
+            p = os.path.join(d, f)
+            if os.path.normcase(os.path.abspath(p)) in keep:
+                continue
+            try:
+                if os.path.getmtime(p) >= since - 5:
+                    os.remove(p)
+                    gone.append(p)
+            except OSError:
+                pass
+    # NKEditor's own work folder for an import: Temp\<YYYYMMDDhhmmss>_<stem>
+    # (the whole spec as .hml); it is not removed when the editor closes
+    nk_temp = os.path.join(os.path.dirname(NK_EXE), 'Temp')
+    try:
+        for f in os.listdir(nk_temp):
+            p = os.path.join(nk_temp, f)
+            if f.lower().endswith('_' + base_name.lower()) \
+                    and os.path.isdir(p):
+                import shutil
+                shutil.rmtree(p, ignore_errors=True)
+                gone.append(p)
+    except OSError:
+        pass
+    if gone:
+        _log('removed stray copies: %r' % gone)
+    return gone
+
+
 def _wait_saveas(pid, first=12, building=60):
     """Wait for the Save-As dialog after one SAVE_AS post: `first` seconds,
     then up to `building` more while a half-built one is on its way."""
@@ -782,7 +861,18 @@ def nk_import_and_save_hlt(xml_path, base_name, launch_timeout=120,
                            save_timeout=90, keep_open=False, out_dir=None):
     """Hidden-desktop wrapper of _nk_import_and_save_hlt (same arguments).
     A hidden run that fails is retried once on the normal desktop, where a
-    prompt nobody anticipated (an update notice, say) can at least be seen."""
+    prompt nobody anticipated (an update notice, say) can at least be seen.
+    Stray copies of the output are removed afterwards."""
+    t0 = time.time()
+    r = _import_attempts(xml_path, base_name, launch_timeout, save_timeout,
+                         keep_open, out_dir)
+    if not keep_open:
+        _sweep_strays(base_name, t0, keep=[r])
+    return r
+
+
+def _import_attempts(xml_path, base_name, launch_timeout, save_timeout,
+                     keep_open, out_dir):
     if keep_open:
         return _nk_import_and_save_hlt(xml_path, base_name, launch_timeout,
                                        save_timeout, keep_open, out_dir)
@@ -911,14 +1001,18 @@ def _nk_import_and_save_hlt(xml_path, base_name, launch_timeout=120,
             break
         time.sleep(1)
     if not dlg:
+        _cancel_other_saveas(pid, None)
         return None
     time.sleep(0.8)   # let the DirectUI dialog finish initializing
+    _cancel_other_saveas(pid, dlg)
     # The dialog's starting folder follows the instance's last-used directory
     # (e.g. the user's Desktop when our launch was handed to an already-running
     # NKEditor). The filename Edit is DirectUI-shimmed: WM_SETTEXT is refused
     # and WM_PASTE can leave a mangled name, so instead of forcing a path we
     # read the dialog's folder and watch that exact file, then move it.
     dlg_dir = _dialog_dir(dlg)
+    if dlg_dir:
+        _SEEN_DIRS.add(dlg_dir)
     dlg_file = os.path.join(dlg_dir, base_name + '.hlt') if dlg_dir else None
     _log('dialog dir=%r -> file=%r' % (dlg_dir, dlg_file))
     # The filename box can't be driven reliably (DirectUI), so the save lands
@@ -983,21 +1077,24 @@ def _nk_import_and_save_hlt(xml_path, base_name, launch_timeout=120,
         # foreign same-named files were already rejected before 저장 was
         # clicked, so a confirm now can only concern this run's own output).
         _dismiss_nk_dialogs(pid, prefer='yes')
-        # re-click 저장 on every still-open save-as dialog if the first
-        # click didn't take — but NEVER while a modal is up, and only via
+        # re-click 저장 on OUR save-as dialog if the first click didn't take
+        # (any other one is a stacked extra: cancel it - clicking it saved a
+        # stray copy) — but NEVER while a modal is up, and only via
         # PostMessage: SendMessage to the modal-blocked thread would hang
         # us dead.
         if not _modal_up(pid):
-            for d in _find_saveas_dialogs(pid):
-                b = (_find_save_button(d)
-                     or _find_button_text(d, ('저장', 'Save')))
+            _cancel_other_saveas(pid, dlg)
+            if _dlg_alive(dlg):
+                b = (_find_save_button(dlg)
+                     or _find_button_text(dlg, ('저장', 'Save')))
                 if b:
                     _user.PostMessageW(b, 0x00F5, 0, 0)   # BM_CLICK
                 else:
-                    _user.PostMessageW(d, 0x0111, 1, 0)   # WM_COMMAND IDOK
+                    _user.PostMessageW(dlg, 0x0111, 1, 0)  # WM_COMMAND IDOK
         time.sleep(0.8)
     if saved:
         _settled(saved)
+    _cancel_other_saveas(pid, None)
 
     if not keep_open and pid == proc.pid:
         # Only close the frame when it belongs to the process WE launched.
@@ -1086,7 +1183,16 @@ def _select_combo_item(dlg, combo, index):
 def nk_export_rtf(hlt_path, launch_timeout=120, save_timeout=90):
     """Hidden-desktop wrapper of _nk_export_rtf. A hidden run that fails
     without a crash is retried once visibly; a crash is left to the
-    caller's own retry."""
+    caller's own retry. Stray copies (a .HLT saved by a stacked dialog,
+    say) are removed afterwards."""
+    t0 = time.time()
+    r = _export_attempts(hlt_path, launch_timeout, save_timeout)
+    _sweep_strays(os.path.splitext(os.path.basename(hlt_path))[0], t0,
+                  keep=[r, hlt_path])
+    return r
+
+
+def _export_attempts(hlt_path, launch_timeout, save_timeout):
     r, hidden = _run_hidden(_nk_export_rtf, hlt_path, launch_timeout,
                             save_timeout)
     if r or not hidden or LAST_EXPORT_CRASHED:
@@ -1177,8 +1283,10 @@ def _nk_export_rtf(hlt_path, launch_timeout=120, save_timeout=90):
             break
         time.sleep(1)
     if not dlg:
+        _cancel_other_saveas(pid, None)
         return _fail('다른 이름으로 저장 대화상자가 뜨지 않음', _dead())
     time.sleep(0.8)
+    _cancel_other_saveas(pid, dlg)
 
     # switch the file-type combo to RTF — whichever combo exposes an 'RTF'
     # item. That also rewrites the proposed filename extension.
@@ -1207,6 +1315,8 @@ def _nk_export_rtf(hlt_path, launch_timeout=120, save_timeout=90):
         except OSError:
             pass
     dlg_dir = _dialog_dir(dlg)
+    if dlg_dir:
+        _SEEN_DIRS.add(dlg_dir)
     _log('export-rtf: dir=%r' % dlg_dir)
     # same foreign-file guard as the .hlt save: a same-named file that
     # predates this run in the dialog's folder must never be overwritten
@@ -1261,14 +1371,19 @@ def _nk_export_rtf(hlt_path, launch_timeout=120, save_timeout=90):
             break
         _dismiss_nk_dialogs(pid, prefer='yes')
         if not _modal_up(pid):
-            for d in _find_saveas_dialogs(pid):
-                b = (_find_save_button(d)
-                     or _find_button_text(d, ('저장', 'Save')))
+            # only OUR dialog (its type is RTF); a stacked extra still has
+            # the default *.HLT type and saved a stray .HLT copy when clicked
+            _cancel_other_saveas(pid, dlg)
+            if _user.IsWindow(dlg):
+                b = (_find_save_button(dlg)
+                     or _find_button_text(dlg, ('저장', 'Save')))
                 if b:
                     _user.PostMessageW(b, 0x00F5, 0, 0)
                 else:
-                    _user.PostMessageW(d, 0x0111, 1, 0)
+                    _user.PostMessageW(dlg, 0x0111, 1, 0)
         time.sleep(0.8)
+    if not _modal_up(pid):
+        _cancel_other_saveas(pid, None)
 
     if not saved:
         if _dead():
