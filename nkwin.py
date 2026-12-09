@@ -33,7 +33,19 @@ _CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 DEBUG = os.environ.get('NKWIN_DEBUG', '') != ''
 
 
+# docx2hlt's --log-dir points this at its log file: the step trace then goes
+# there (always) without cluttering the console (only with NKWIN_DEBUG)
+LOG_FILE = None
+
+
 def _log(msg):
+    if LOG_FILE is not None:
+        try:
+            LOG_FILE.write('  [nkwin %s] %s\n'
+                           % (time.strftime('%H:%M:%S'), msg))
+            LOG_FILE.flush()
+        except Exception:
+            pass
     if DEBUG:
         import sys as _s
         print('  [nkwin] ' + msg, file=_s.stderr, flush=True)
@@ -55,16 +67,308 @@ def _wpid(h):
     return pid.value
 
 
+# --- hidden desktop -------------------------------------------------------
+# NKEditor is a GUI app with no headless mode, so "headless" here means: run
+# it on a second desktop of the interactive window station (CreateDesktop).
+# Nothing on that desktop is ever shown and it has no taskbar, but its
+# windows are real, so the message-driven automation below works unchanged
+# once the driving thread is switched onto it (SetThreadDesktop: EnumWindows
+# only sees the calling thread's desktop). NKEDITOR_VISIBLE=1 turns it off.
+HIDDEN_DESKTOP = 'docx2hlt'
+HIDE = os.environ.get('NKEDITOR_VISIBLE', '') == ''
+_ON_HIDDEN = False          # True while the calling thread sits on it
+_LAST_PROC = None           # what the last _launch started
+_hdesk = None
+# KIPO's auto-updater. NKEditor starts it itself (CheckUp.exe -> Update.exe
+# -> Update2.exe, all under C:\KipoNet), so on the hidden desktop its
+# "자동업데이트" prompt would wait for a click nobody can give. A window of
+# one of these there ends the hidden attempt: the updater (still at its
+# prompt - nothing is copied before the click) and our editor are killed,
+# and the work is redone on the normal desktop, where the editor starts the
+# updater again and the user can answer it. Once seen, the rest of the run
+# stays visible.
+#
+# A windowless updater (CheckUp.exe still talking to the server when our
+# editor is done) would outlive the run unseen, so every process our hidden
+# editor starts is tracked by parent PID while we wait on it (the tree is
+# remembered: an orphan keeps its dead parent's PID), and whatever of it is
+# still alive at the end is killed and checked gone. Only programs under
+# C:\KipoNet are touched.
+_UPDATER_EXES = ('checkup.exe', 'update.exe', 'update2.exe')
+UPDATE_SEEN = False
+KIPO_DIR = os.path.dirname(os.path.dirname(NK_EXE)).lower()   # C:\KipoNet
+_TREE = set()               # PIDs started (directly or not) by our editor
+CLEANUP_REPORT = []         # what the hidden runs had to kill, for docx2hlt
+
+
+class _UpdaterUp(Exception):
+    def __init__(self, pids):
+        Exception.__init__(self, 'KIPO updater window on the hidden desktop')
+        self.pids = pids
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [('dwSize', wintypes.DWORD), ('cntUsage', wintypes.DWORD),
+                ('th32ProcessID', wintypes.DWORD),
+                ('th32DefaultHeapID', ctypes.c_void_p),
+                ('th32ModuleID', wintypes.DWORD),
+                ('cntThreads', wintypes.DWORD),
+                ('th32ParentProcessID', wintypes.DWORD),
+                ('pcPriClassBase', ctypes.c_long),
+                ('dwFlags', wintypes.DWORD),
+                ('szExeFile', ctypes.c_wchar * 260)]
+
+
+def _processes():
+    """{pid: (parent pid, exe name)} of every running process."""
+    k32 = ctypes.windll.kernel32
+    k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)    # TH32CS_SNAPPROCESS
+    out = {}
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return out
+    try:
+        e = _PROCESSENTRY32W()
+        e.dwSize = ctypes.sizeof(e)
+        ok = k32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(e))
+        while ok:
+            out[e.th32ProcessID] = (e.th32ParentProcessID, e.szExeFile)
+            ok = k32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(e))
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(snap))
+    return out
+
+
+def _track(root):
+    """Add every live descendant of `root` (or of a PID already tracked)
+    to _TREE; returns the live tracked PIDs with their exe names."""
+    procs = _processes()
+    grew = True
+    while grew:
+        grew = False
+        for pid, (pp, name) in procs.items():
+            if pid not in _TREE and pid != root \
+                    and (pp == root or pp in _TREE):
+                _TREE.add(pid)
+                grew = True
+                _log('editor %d started %s (pid %d)' % (root, name, pid))
+    return {pid: procs[pid][1] for pid in _TREE if pid in procs}
+
+
+def _exe_path(pid):
+    h = _k32.OpenProcess(0x1000, False, pid)   # QUERY_LIMITED_INFORMATION
+    if not h:
+        return ''
+    try:
+        buf = ctypes.create_unicode_buffer(520)
+        n = wintypes.DWORD(520)
+        if _k32.QueryFullProcessImageNameW(ctypes.c_void_p(h), 0, buf,
+                                           ctypes.byref(n)):
+            return buf.value
+        return ''
+    finally:
+        _k32.CloseHandle(h)
+
+
+def _is_kipo(pid):
+    return _exe_path(pid).lower().startswith(KIPO_DIR + '\\')
+
+
+def _check_updater():
+    if not _ON_HIDDEN:
+        return
+    if _LAST_PROC is not None:
+        _track(_LAST_PROC.pid)
+    pids = sorted({p for h, cn, t, p in _top_windows()
+                   if _exe_name(p).lower() in _UPDATER_EXES})
+    if pids:
+        raise _UpdaterUp(pids)
+
+
+def _kill_pid(pid):
+    h = _k32.OpenProcess(0x00100001, False, pid)  # TERMINATE | SYNCHRONIZE
+    if h:
+        _k32.TerminateProcess(h, 1)
+        _k32.WaitForSingleObject(h, 5000)
+        _k32.CloseHandle(h)
+
+
+def _clean_hidden(root):
+    """After a hidden run: kill what is left of our editor's process tree
+    (KIPO programs only) and confirm it is gone. Returns the names killed;
+    names still alive afterwards go to CLEANUP_REPORT as a warning."""
+    global UPDATE_SEEN
+    left = _track(root) if root else {}
+    killed = []
+    for pid, name in sorted(left.items()):
+        if not _is_kipo(pid):
+            continue
+        _log('killing leftover %s (pid %d) on the hidden desktop'
+             % (name, pid))
+        _kill_pid(pid)
+        killed.append(name)
+        if name.lower() in _UPDATER_EXES:
+            UPDATE_SEEN = True
+    still = sorted(n for p, n in _track(root).items() if _is_kipo(p)) \
+        if root else []
+    if killed:
+        CLEANUP_REPORT.append(('killed', killed))
+    if still:
+        CLEANUP_REPORT.append(('alive', still))
+    _log('hidden desktop clean-up: killed %r, still alive %r'
+         % (killed, still))
+    return killed
+
+
+def _sweep_hidden():
+    """Before a hidden run: a KIPO window left on the hidden desktop by an
+    earlier run that was cut short (its driver killed) is killed too."""
+    for h, cn, t, p in _top_windows():
+        if _is_kipo(p):
+            name = _exe_name(p)
+            _log('earlier run left %s (pid %d) on the hidden desktop'
+                 % (name, p))
+            _kill_pid(p)
+            CLEANUP_REPORT.append(('earlier', [name]))
+
+_user.CreateDesktopW.restype = ctypes.c_void_p
+_user.CreateDesktopW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                 ctypes.c_void_p, wintypes.DWORD,
+                                 wintypes.DWORD, ctypes.c_void_p]
+_user.GetThreadDesktop.restype = ctypes.c_void_p
+_user.GetThreadDesktop.argtypes = [wintypes.DWORD]
+_user.SetThreadDesktop.argtypes = [ctypes.c_void_p]
+_k32 = ctypes.windll.kernel32
+_k32.OpenProcess.restype = ctypes.c_void_p
+_k32.CloseHandle.argtypes = [ctypes.c_void_p]
+_k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+_k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p,
+                                    ctypes.POINTER(wintypes.DWORD)]
+_k32.TerminateProcess.argtypes = [ctypes.c_void_p, wintypes.UINT]
+
+
+class _STARTUPINFOW(ctypes.Structure):
+    _fields_ = [('cb', wintypes.DWORD), ('lpReserved', wintypes.LPWSTR),
+                ('lpDesktop', wintypes.LPWSTR), ('lpTitle', wintypes.LPWSTR),
+                ('dwX', wintypes.DWORD), ('dwY', wintypes.DWORD),
+                ('dwXSize', wintypes.DWORD), ('dwYSize', wintypes.DWORD),
+                ('dwXCountChars', wintypes.DWORD),
+                ('dwYCountChars', wintypes.DWORD),
+                ('dwFillAttribute', wintypes.DWORD),
+                ('dwFlags', wintypes.DWORD), ('wShowWindow', wintypes.WORD),
+                ('cbReserved2', wintypes.WORD),
+                ('lpReserved2', ctypes.c_void_p),
+                ('hStdInput', ctypes.c_void_p),
+                ('hStdOutput', ctypes.c_void_p),
+                ('hStdError', ctypes.c_void_p)]
+
+
+class _PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [('hProcess', ctypes.c_void_p), ('hThread', ctypes.c_void_p),
+                ('dwProcessId', wintypes.DWORD),
+                ('dwThreadId', wintypes.DWORD)]
+
+
+class _HiddenProc(object):
+    """The bits of subprocess.Popen this module uses (pid, poll, kill)."""
+
+    def __init__(self, hproc, pid):
+        self._h = hproc
+        self.pid = pid
+        self.returncode = None
+
+    def poll(self):
+        if self.returncode is None and \
+                _k32.WaitForSingleObject(self._h, 0) == 0:
+            code = wintypes.DWORD()
+            _k32.GetExitCodeProcess(self._h, ctypes.byref(code))
+            self.returncode = code.value
+        return self.returncode
+
+    def kill(self):
+        if self.poll() is None:
+            _k32.TerminateProcess(self._h, 1)
+            _k32.WaitForSingleObject(self._h, 5000)   # it ends async
+
+
+def _desktop():
+    global _hdesk
+    if _hdesk is None:
+        # GENERIC_ALL; opens the desktop if an earlier run left it alive
+        _hdesk = _user.CreateDesktopW(HIDDEN_DESKTOP, None, None, 0,
+                                      0x10000000, None) or 0
+    return _hdesk
+
+
 def _launch(path):
-    """Start a private NKEditor on `path`, minimized and without activation.
-    NKEditor 6.3 is not single-instance - every launch is a new process with
-    its own frame - so a normal launch pops a second editor window over the
-    one the user already has open. Everything here is message-driven, so the
-    minimized frame (and its unfocused Save-As dialog) works the same."""
+    """Start a private NKEditor on `path`. NKEditor 6.3 is not
+    single-instance - every launch is a new process with its own frame. On
+    the hidden desktop nothing shows; otherwise it starts minimized and
+    without activation so it does not pop over the user's own editor."""
+    global _LAST_PROC
+    if _ON_HIDDEN:
+        si = _STARTUPINFOW()
+        si.cb = ctypes.sizeof(si)
+        si.lpDesktop = 'WinSta0\\' + HIDDEN_DESKTOP
+        pi = _PROCESS_INFORMATION()
+        cmd = ctypes.create_unicode_buffer(
+            subprocess.list2cmdline([NK_EXE, path]))
+        if not _k32.CreateProcessW(None, cmd, None, None, False, 0, None,
+                                   os.path.dirname(NK_EXE),
+                                   ctypes.byref(si), ctypes.byref(pi)):
+            raise OSError('CreateProcess(NKEditor) failed: %d'
+                          % _k32.GetLastError())
+        _k32.CloseHandle(pi.hThread)
+        _LAST_PROC = _HiddenProc(pi.hProcess, pi.dwProcessId)
+        return _LAST_PROC
     si = subprocess.STARTUPINFO()
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     si.wShowWindow = 7                       # SW_SHOWMINNOACTIVE
-    return subprocess.Popen([NK_EXE, path], startupinfo=si)
+    _LAST_PROC = subprocess.Popen([NK_EXE, path], startupinfo=si)
+    return _LAST_PROC
+
+
+def _run_hidden(fn, *a, **k):
+    """Run fn on the hidden desktop: switch this thread onto it, launch
+    there, switch back. Returns (result, ran_hidden). Whatever our NKEditor
+    left running there is killed afterwards - nobody could see or close it."""
+    global _ON_HIDDEN, _LAST_PROC, UPDATE_SEEN
+    if not HIDE or UPDATE_SEEN:
+        return fn(*a, **k), False
+    tid = _k32.GetCurrentThreadId()
+    home = _user.GetThreadDesktop(tid)
+    hd = _desktop()
+    if not hd or not _user.SetThreadDesktop(hd):
+        _log('hidden desktop unavailable (%d) - visible run'
+             % _k32.GetLastError())
+        return fn(*a, **k), False
+    _ON_HIDDEN = True
+    _LAST_PROC = None
+    _TREE.clear()
+    _sweep_hidden()
+    try:
+        return fn(*a, **k), True
+    except _UpdaterUp as e:
+        UPDATE_SEEN = True
+        _log('KIPO updater %r on the hidden desktop - killed' % e.pids)
+        for pid in e.pids:
+            _kill_pid(pid)
+        return None, True
+    finally:
+        p = _LAST_PROC
+        if p is not None:
+            t0 = time.time()
+            while p.poll() is None and time.time() - t0 < 15 \
+                    and not UPDATE_SEEN:
+                _track(p.pid)
+                time.sleep(0.3)
+            _track(p.pid)
+            if p.poll() is None:
+                _log('killing leftover hidden NKEditor pid=%d' % p.pid)
+                p.kill()
+        _clean_hidden(p.pid if p is not None else None)
+        _ON_HIDDEN = False
+        _user.SetThreadDesktop(home)
 
 
 def _exe_name(pid):
@@ -202,6 +506,29 @@ def _find_saveas_dialog(pid=None):
     return ds[0] if ds else None
 
 
+def _saveas_building(pid):
+    """A Save-As dialog of `pid` that is up but not finished: on a busy
+    machine the shell view (NamespaceTreeControl, DUIViewWndClassName) is
+    there seconds before the filename ComboBoxEx32 (seen: 7 s later, after
+    13 s). Posting SAVE_AS again then only stacks another dialog."""
+    for h, cn, t, p in _top_windows():
+        if p == pid and cn == '#32770' and (
+                _has_child_class(h, 'NamespaceTreeControl')
+                or _has_child_class(h, 'DUIViewWndClassName')):
+            return h
+    return None
+
+
+def _wait_saveas(pid, first=12, building=60):
+    """Wait for the Save-As dialog after one SAVE_AS post: `first` seconds,
+    then up to `building` more while a half-built one is on its way."""
+    dlg = _wait_for(lambda: _find_saveas_dialog(pid), first)
+    if not dlg and _saveas_building(pid):
+        _log('save-as dialog still building - waiting')
+        dlg = _wait_for(lambda: _find_saveas_dialog(pid), building)
+    return dlg
+
+
 def _modal_up(pid):
     """True while pid shows a modal prompt — a #32770 that is NOT a save-as
     dialog (overwrite confirm, error box, recovery prompt). While one is up,
@@ -266,6 +593,7 @@ def _dismiss_nk_dialogs(pid, prefer='yes', ok_paths=None):
     Note: Vista+ overwrite-confirm and XML-conversion prompts DO contain a
     DirectUIHWND child — they're still plain button dialogs, so the file-list
     class is the only safe discriminator."""
+    _check_updater()      # every wait loop passes here
     yes = ('예', '확인', 'Yes', 'OK')
     no = ('아니요', '아니오', '취소', 'No', 'Cancel')
     want = yes if prefer == 'yes' else no
@@ -450,8 +778,30 @@ def _tree_item_count(hwnd):
     return max(counts) if counts else 0
 
 
-def nk_import_and_save_hlt(xml_path, base_name, launch_timeout=45,
-                           save_timeout=30, keep_open=False, out_dir=None):
+def nk_import_and_save_hlt(xml_path, base_name, launch_timeout=120,
+                           save_timeout=90, keep_open=False, out_dir=None):
+    """Hidden-desktop wrapper of _nk_import_and_save_hlt (same arguments).
+    A hidden run that fails is retried once on the normal desktop, where a
+    prompt nobody anticipated (an update notice, say) can at least be seen."""
+    if keep_open:
+        return _nk_import_and_save_hlt(xml_path, base_name, launch_timeout,
+                                       save_timeout, keep_open, out_dir)
+    r, hidden = _run_hidden(_nk_import_and_save_hlt, xml_path, base_name,
+                            launch_timeout, save_timeout, False, out_dir)
+    if r or not hidden:
+        return r
+    if UPDATE_SEEN:
+        print('  (KIPO 업데이트 안내가 떠서 NKEditor를 화면에 띄워 다시 '
+              '시도합니다. 업데이트를 진행하면 이번 변환이 실패할 수 '
+              '있으니, 끝난 뒤 다시 변환하세요)', flush=True)
+    else:
+        print('  (숨김 실행 실패 - NKEditor 창을 띄워 다시 시도)', flush=True)
+    return _nk_import_and_save_hlt(xml_path, base_name, launch_timeout,
+                                   save_timeout, False, out_dir)
+
+
+def _nk_import_and_save_hlt(xml_path, base_name, launch_timeout=120,
+                            save_timeout=90, keep_open=False, out_dir=None):
     """Open `xml_path` in NKEditor, drive Save-As to produce a .hlt, and return
     the saved .hlt path. Returns None on failure.
 
@@ -554,7 +904,7 @@ def nk_import_and_save_hlt(xml_path, base_name, launch_timeout=45,
     dlg = None
     for _attempt in range(6):
         _user.PostMessageW(hwnd, 0x0111, 0xE104, 0)   # WM_COMMAND SAVE_AS
-        dlg = _wait_for(lambda: _find_saveas_dialog(pid), 12)
+        dlg = _wait_saveas(pid)
         _log('save-as attempt %d -> dlg %s'
              % (_attempt, hex(dlg) if dlg else None))
         if dlg:
@@ -733,7 +1083,25 @@ def _select_combo_item(dlg, combo, index):
     time.sleep(0.4)
 
 
-def nk_export_rtf(hlt_path, launch_timeout=45, save_timeout=30):
+def nk_export_rtf(hlt_path, launch_timeout=120, save_timeout=90):
+    """Hidden-desktop wrapper of _nk_export_rtf. A hidden run that fails
+    without a crash is retried once visibly; a crash is left to the
+    caller's own retry."""
+    r, hidden = _run_hidden(_nk_export_rtf, hlt_path, launch_timeout,
+                            save_timeout)
+    if r or not hidden or LAST_EXPORT_CRASHED:
+        return r
+    if UPDATE_SEEN:
+        print('  (KIPO 업데이트 안내가 떠서 NKEditor를 화면에 띄워 다시 '
+              '시도합니다. 업데이트를 진행하면 이번 변환이 실패할 수 '
+              '있으니, 끝난 뒤 다시 변환하세요)', flush=True)
+    else:
+        print('  (숨김 실행 실패: %s - NKEditor 창을 띄워 다시 시도)'
+              % LAST_EXPORT_ERROR, flush=True)
+    return _nk_export_rtf(hlt_path, launch_timeout, save_timeout)
+
+
+def _nk_export_rtf(hlt_path, launch_timeout=120, save_timeout=90):
     """Open `hlt_path` in NKEditor and save it back as RTF via Save-As
     (file-type combo -> 'RTF(*.RTF)'). Returns the produced .rtf path or None.
     Used so a docx2hlt run can offer a Word-comparable view of what actually
@@ -804,7 +1172,7 @@ def nk_export_rtf(hlt_path, launch_timeout=45, save_timeout=30):
     dlg = None
     for _attempt in range(6):
         _user.PostMessageW(hwnd, 0x0111, 0xE104, 0)   # WM_COMMAND SAVE_AS
-        dlg = _wait_for(lambda: _find_saveas_dialog(pid), 12)
+        dlg = _wait_saveas(pid)
         if dlg:
             break
         time.sleep(1)

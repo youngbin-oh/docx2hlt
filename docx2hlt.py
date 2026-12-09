@@ -1039,8 +1039,17 @@ HEAD2XML = {
     '배경이되는기술': 'background', '종래기술': 'background',
     '종래의기술': 'background', '종래기술설명': 'background',
     '선행기술': 'background', '배경기술및선행기술': 'background',
-    '발명의내용': 'problem',                      # container -> problem bucket
-    '해결하고자하는과제': 'problem', '발명의목적': 'problem',
+    # 【선행기술문헌】 <citation-list> with 【특허문헌】 <patent-literature> and
+    # 【비특허문헌】 <non-patent-literature> (PatentCAFDOC.xsd, ST.36 1.6)
+    '선행기술문헌': 'citation', '선행기술문헌목록': 'citation',
+    '특허문헌': 'patlit', '비특허문헌': 'npatlit',
+    # container: text right under it folds into its first sub-item
+    '발명의내용': 'disclosure',
+    # NKEditor shows <tech-problem> as 【해결하려는 과제】. The schema's
+    # <tech-problem-for-soultion> (sic, "해결하고자 하는 과제") imports with
+    # its heading dropped (tested 2026-11-16), so both names map here.
+    '해결하고자하는과제': 'problem', '발명이해결하고자하는과제': 'problem',
+    '발명의목적': 'problem',
     '발명의과제': 'problem', '기술적과제': 'problem',
     '해결하려는과제': 'problem', '발명이해결하고자하는과제': 'problem',
     '발명이해결하고자하는기술적과제': 'problem',
@@ -1054,7 +1063,12 @@ HEAD2XML = {
     '발명의작용효과': 'effects', '유리한효과및작용': 'effects',
     '발명에따른효과': 'effects', '기술적효과': 'effects',
     '도면의간단한설명': 'drawdesc', '간단한도면설명': 'drawdesc',
-    '도면설명': 'drawdesc', '부호의설명': 'drawdesc', '도면의설명': 'drawdesc',
+    '도면설명': 'drawdesc', '도면의설명': 'drawdesc',
+    # own items, not parts of the sections around them
+    '부호의설명': 'refsigns', '도면부호의설명': 'refsigns',
+    '주요부호의설명': 'refsigns', '도면의주요부분에대한부호의설명': 'refsigns',
+    '산업상이용가능성': 'industrial', '산업상이용가능': 'industrial',
+    '수탁번호': 'deposit', '서열목록자유텍스트': 'seqtext',
     '발명을실시하기위한구체적인내용': 'embodiments',
     '발명의실시를위한구체적인내용': 'embodiments',
     '발명을실시하기위한형태': 'embodiments',
@@ -1088,11 +1102,24 @@ SOI = ('problem', 'solution', 'effects')     # live inside <summary-of-invention
 # no 대표도), and each <figure> holds exactly one <img>. Headings below
 # override HEAD2XML in the PCT build only, so domestic output is unchanged.
 PCT_HEAD2XML = {
-    '발명의내용': 'disclosure', '발명의상세한설명': 'disclosure',
+    '발명의상세한설명': 'disclosure',
     '요약서': 'summary',
     '발명의실시를위한최선의형태': 'bestmode',
     '산업상이용가능성': 'industrial',
 }
+# Domestic items NKEditor's PCT명세서(국제출원) form does not have: the ST.36
+# elements exist, but an import shows no heading for them, folds their text
+# into the item before and loses <non-patent-literature> text altogether
+# (sequence-list-text comes out as 【서열목록】). Kept as [ ] lines in PCT.
+PCT_NO_ITEM = ('citation', 'patlit', 'npatlit', 'refsigns', 'deposit',
+               'seqtext')
+# 【수학식 N】/【표 N】/【화학식 N】 items (domestic only): a <p> holding
+# <maths|tables|chemistry num="N"><img/></...>. maths/chemistry take one
+# image, tables several. In PCT they stay [ ] lines (an ePCT PDF may break
+# lines at such items - unverified - and the label line is kept as text).
+OBJ_HEAD = re.compile(r'^【\s*(수학식|표|화학식)\s*(\d+[A-Za-z]?)\s*】$')
+OBJ_TAG = {'수학식': 'maths', '표': 'tables', '화학식': 'chemistry'}
+OBJ_NAME = {v: k for k, v in OBJ_TAG.items()}
 PCT_TAG = {
     'drawdesc': 'description-of-drawings', 'bestmode': 'best-mode',
     'embodiments': 'mode-for-invention',
@@ -1165,6 +1192,12 @@ def canon_xml_section(text, en=False):
         base = _norm_tag(mnum.group(1))
         num = mnum.group(2) + mnum.group(3).lower()
         return ('claim' if base in ('청구항', '청구') else 'figure', num)
+    # 【실시예】 / 【실시예 N】: an <embodiments-example> inside 【발명을 실시하기
+    # 위한 구체적인 내용】 (build_patent_xml falls back to the embodiments
+    # section itself when no such section is open)
+    mex = re.match(r'^실시예(\d+)?$', inner)
+    if mex:
+        return ('example', mex.group(1))
     if inner in HEAD2XML:
         return (HEAD2XML[inner], None)
     return None
@@ -1310,6 +1343,9 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
     cur_claim = None        # current claim dict while in 'claim'
     cur_fig = None          # current figure list while in 'figure'
     seen_heading = False
+    examples = []           # 【실시예 N】: (bucket key, num) in document order
+    seen_emb = False        # 【발명을 실시하기 위한 구체적인 내용】 opened
+    order_seen = []         # buckets in the order their headings appear
 
     def add(bucket, runs, images):
         buckets.setdefault(bucket, []).append((runs, images))
@@ -1336,14 +1372,61 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
     container = None        # 'claims' / 'drawings' / 'abstract' while cur == ''
     dropped = []            # (container, text) body text with no home
     unknown_heads = []      # (【heading】, section it fell into)
+    # domestic 【수학식 N】/【표 N】/【화학식 N】 + the image paragraph after it
+    # -> <maths|tables|chemistry num> (the item's content must be a picture
+    # or table, S-009). obj_pending = (tag, num, label runs) until then.
+    obj_pending = [None]
+
+    def flush_obj(why):
+        """The label never got its picture: keep it as a plain [ ] line."""
+        tag, num, lab = obj_pending[0]
+        obj_pending[0] = None
+        add(cur, unmark(lab), [])
+        WARNINGS.append('【%s %s】: %s - 항목으로 만들지 않고 [ ] 줄로 둠'
+                        % (OBJ_NAME[tag], num, why))
 
     for runs, images, pp in paras:
         text = ''.join(r[0] for r in runs)
         sec = canon_xml_section(text, en)
+        if obj_pending[0] and (sec is not None or text.strip() or images):
+            if sec is None and not text.strip() and images and (
+                    obj_pending[0][0] == 'tables' or len(images) == 1):
+                tag, num, _lab = obj_pending[0]
+                obj_pending[0] = None
+                add(cur, {'obj': tag, 'num': num}, images)
+                continue
+            flush_obj('다음 줄이 바로 다른 항목' if sec is not None else
+                      '다음 문단이 그림이 아닌 글자 (수식 개체나 그림이어야 '
+                      '항목이 됨)' if not images else
+                      '다음 문단에 그림과 글자가 섞임' if text.strip() else
+                      '다음 문단의 그림이 %d개 (1개여야 함)' % len(images))
+        mo = (OBJ_HEAD.match(text.strip())
+              if not pct and sec is None and cur and
+              cur not in ('title', 'claim', 'figure', 'absfig') else None)
+        if mo:
+            tag = OBJ_TAG[mo.group(1)]
+            if not images:
+                obj_pending[0] = (tag, mo.group(2), runs)
+                continue
+            if tag == 'tables' or len(images) == 1:
+                # label and picture in one paragraph
+                add(cur, {'obj': tag, 'num': mo.group(2)}, images)
+                continue
         if pct and not en:
             mh = re.match(r'^【\s*(.+?)\s*】\s*$', text.strip())
             if mh and _norm_tag(mh.group(1)) in PCT_HEAD2XML:
                 sec = (PCT_HEAD2XML[_norm_tag(mh.group(1))], None)
+        if pct and sec is not None and sec[0] in PCT_NO_ITEM:
+            # the PCT form has no such item: NKEditor merges the text into
+            # the item before it (and drops 비특허문헌 text) - keep the line
+            sec = None
+        if sec is not None and sec[0] == 'example':
+            if not seen_emb and sec[1] is None:
+                # a bare 【실시예】 heading in place of the embodiments section
+                sec = ('embodiments', None)
+            elif pct:
+                # ST.36 <mode-for-invention> holds no examples: keep the line
+                sec = None
         if sec is not None:
             bucket, num = sec
             seen_heading = True
@@ -1362,11 +1445,20 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
                 cur = 'figure'
             elif bucket == 'absfig':
                 cur = 'absfig'
+            elif bucket == 'example':
+                key = 'ex%d' % len(examples)
+                examples.append((key, num))
+                buckets.setdefault(key, [])
+                cur = key
             elif bucket == 'claims' or bucket == 'drawings' or bucket == 'abstract':
                 cur = ''          # container heading: no direct content
                 container = bucket
             else:
                 cur = bucket
+                if bucket == 'embodiments':
+                    seen_emb = True
+                if bucket not in order_seen:
+                    order_seen.append(bucket)
             continue
         # content paragraph
         if not text.strip() and not images:
@@ -1420,12 +1512,17 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
                             'imgs': list(images)})
         elif text.strip():
             dropped.append((container or cur or '?', text.strip()))
+    if obj_pending[0]:
+        flush_obj('문서 끝에 그림이 없음')
 
     if not seen_heading:
         return None                     # not a patent-sectioned doc
     sec_name = {
         'title': '발명의 명칭', 'techfield': '기술분야',
         'background': '배경기술', 'disclosure': '발명의 내용',
+        'citation': '선행기술문헌', 'patlit': '특허문헌',
+        'npatlit': '비특허문헌', 'refsigns': '부호의 설명',
+        'deposit': '수탁번호', 'seqtext': '서열목록 자유텍스트',
         'problem': '해결하려는 과제', 'solution': '과제의 해결 수단',
         'effects': '발명의 효과', 'drawdesc': '도면의 간단한 설명',
         'bestmode': '최선의 형태', 'embodiments': '발명의 실시 내용',
@@ -1536,6 +1633,14 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
     def paras_xml(bucket, counter):
         rows = []
         for runs, images in buckets.get(bucket, []):
+            if isinstance(runs, dict):
+                # 【수학식 N】-style item: the element alone in its <p>
+                inner = ''.join(img_ref(t, cx, cy) for t, cx, cy, _p in images)
+                if inner:
+                    rows.append('<p num="%04d"><%s num="%s">%s</%s></p>' % (
+                        counter(), runs['obj'], _esc(runs['num']), inner,
+                        runs['obj']))
+                continue
             body = runs_with_imgs(runs, images)
             if not body.strip():
                 continue
@@ -1553,15 +1658,60 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
         body = paras_xml(bucket, counter)
         return '<%s>%s</%s>' % (tag, body, tag) if body else ''
 
+    def citation_xml():
+        """<citation-list>: text right under 【선행기술문헌】, then
+        【특허문헌】 / 【비특허문헌】 (both must sit inside the list)."""
+        body = (paras_xml('citation', counter) +
+                sect('patent-literature', 'patlit') +
+                sect('non-patent-literature', 'npatlit'))
+        return '<citation-list>%s</citation-list>' % body if body else ''
+
+    def tail_xml():
+        """Items after the embodiments (부호의 설명, 산업상 이용가능성,
+        수탁번호, 서열목록 자유텍스트) in the order the docx has them."""
+        tags = {'refsigns': 'reference-signs-list',
+                'industrial': 'industrial-applicability',
+                'deposit': 'reference-to-deposited-biological-material',
+                'seqtext': 'sequence-list-text'}
+        keys = sorted(tags, key=lambda b: (order_seen.index(b)
+                                           if b in order_seen else 99))
+        return ''.join(sect(tags[b], b) for b in keys)
+
     if pct:
         return _write_pct_xml(outdir, xml_name, title, buckets, claims,
                               fig_xml, absfig or absfig_img, sect, paras_xml,
-                              counter, runs_with_imgs,
+                              counter, runs_with_imgs, citation_xml, tail_xml,
                               lang='en' if en else 'ko')
 
-    soi = (sect('tech-problem', 'problem') +
-           sect('tech-solution', 'solution') +
-           sect('advantageous-effects', 'effects'))
+    # text right under 【발명의 내용】 before any sub-item: fold it into the
+    # first sub-item present (a summary-of-invention of bare p's otherwise)
+    direct = buckets.pop('disclosure', [])
+    if direct:
+        for b in ('problem', 'solution', 'effects'):
+            if buckets.get(b):
+                buckets[b] = direct + buckets[b]
+                direct = []
+                break
+    if direct:
+        buckets['disclosure'] = direct
+    def soi_xml():
+        # built in place so <p num> runs in document order
+        soi = (paras_xml('disclosure', counter) +
+               sect('tech-problem', 'problem') +
+               sect('tech-solution', 'solution') +
+               sect('advantageous-effects', 'effects'))
+        return ('<summary-of-invention>%s</summary-of-invention>' % soi
+                if soi else '')
+
+    def embodiments_xml():
+        body = paras_xml('embodiments', counter)
+        for key, num in examples:
+            ex = paras_xml(key, counter)
+            if ex:
+                body += '<embodiments-example%s>%s</embodiments-example>' % (
+                    ' ex-num="%s"' % _esc(num) if num else '', ex)
+        return ('<description-of-embodiments>%s</description-of-embodiments>'
+                % body if body else '')
 
     L = []
     L.append('<?xml version="1.0" encoding="euc-kr" ?>')
@@ -1573,10 +1723,11 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
              _esc(' '.join(title)))
     L.append(sect('technical-field', 'techfield'))
     L.append(sect('background-art', 'background'))
-    if soi:
-        L.append('<summary-of-invention>%s</summary-of-invention>' % soi)
+    L.append(citation_xml())
+    L.append(soi_xml())
     L.append(sect('description-of-drawings', 'drawdesc'))
-    L.append(sect('description-of-embodiments', 'embodiments'))
+    L.append(embodiments_xml())
+    L.append(tail_xml())
     L.append('</description>')
     # claims
     L.append('<claims>')
@@ -1620,7 +1771,7 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
 
 def _write_pct_xml(outdir, xml_name, title, buckets, claims, fig_xml,
                    had_absfig, sect, paras_xml, counter, runs_with_imgs,
-                   lang='ko'):
+                   citation_xml, tail_xml, lang='ko'):
     """Assemble the 국문/영문 PCT application-body xml from
     build_patent_xml's parsed sections (same buckets/claims/figures as the
     domestic path)."""
@@ -1645,7 +1796,8 @@ def _write_pct_xml(outdir, xml_name, title, buckets, claims, fig_xml,
          '<description>',
          '<invention-title>%s</invention-title>' % _esc(' '.join(title)),
          sect('technical-field', 'techfield'),
-         sect('background-art', 'background')]
+         sect('background-art', 'background'),
+         citation_xml()]
     soi = (sect('tech-problem', 'problem') +
            sect('tech-solution', 'solution') +
            sect('advantageous-effects', 'effects'))
@@ -1653,8 +1805,9 @@ def _write_pct_xml(outdir, xml_name, title, buckets, claims, fig_xml,
         L.append('<disclosure>%s</disclosure>' % soi)
     elif direct:
         L.append(sect('disclosure', 'disclosure'))
-    for b in ('drawdesc', 'bestmode', 'embodiments', 'industrial'):
+    for b in ('drawdesc', 'bestmode', 'embodiments'):
         L.append(sect(PCT_TAG[b], b))
+    L.append(tail_xml())            # 부호의 설명, 산업상 이용가능성, ...
     L.append('</description>')
     # the PCT import drops <br/> inside claim-text (claim lines run together:
     # "메모리; 및프로세싱 ..."); one sibling <claim-text> per line keeps them
@@ -2068,6 +2221,8 @@ FLAT_IMG_REPORT = {'ok': [], 'fixed': []}
 # TIFF; off (--no-image-convert / GUI checkbox) -> images go in as they are
 # (domestic filings may carry color). 의견서 images are never normalized.
 IMAGE_CONVERT = True
+# off (--no-review / GUI checkbox): no .rtf / .compare.docx after the .hlt
+MAKE_REVIEW = True
 ASIS_NOT_BW = []              # with conversion off: gray/color images kept
 
 
@@ -2669,8 +2824,10 @@ KIND_LABEL = {'spec': '국내 특허 명세서', 'pct': '국문 PCT 명세서',
               'pct_en': '영문 PCT 명세서',
               'opinion': '의견서', 'amend': '보정서', 'flat': '일반 문서'}
 # headings only the PCT international-application form uses
+# (산업상 이용가능성 is a domestic item too - an import shows it - so it is
+# no cue)
 PCT_ONLY_HEADS = ('청구의범위', '기술적해결방법', '발명의실시를위한형태',
-                  '발명의실시를위한최선의형태', '산업상이용가능성')
+                  '발명의실시를위한최선의형태')
 AMEND_HEADS = ('보정대상항목', '보정방법', '보정내용')
 # case tokens in the path. Only KIPO filings become .hlt - the PCT
 # international application (SP00001-WO0, ...-WO_SP.., SP00003-PCT) and the
@@ -2915,6 +3072,9 @@ def make_review(src, dst):
     at 146+ CP949 bytes (a case-folder Sent path is ~150), never at 44-136.
     So the export opens a byte-identical copy under a short temp path; the
     rtf still reflects the saved .hlt file, not the import session."""
+    if not MAKE_REVIEW:
+        print('review: 검토 파일(.rtf/.compare.docx) 만들기 꺼짐 - 생략')
+        return
     import nkwin
     import shutil
     base = os.path.splitext(dst)[0]
@@ -3063,9 +3223,16 @@ def convert_one(src, dst, kind=None):
 
     # Patent / PCT / 의견서 docs go through the real structured path: emit the
     # KIPO xml for that kind, let NKEditor build the element tree, then save
-    # .hlt. Plain docs (and a failed structured build) use the flat TerConv
-    # pipeline.
-    if kind != 'flat' and HAVE_PIL:
+    # .hlt. Only plain docs use the flat TerConv pipeline. A failed
+    # structured build used to fall back to flat as well, which handed back
+    # a "일반 문서" .hlt for a spec with nothing but a stderr line to show
+    # for it (user report 2026-12-10); it is now a failed conversion, and a
+    # flat .hlt of such a document needs an explicit --kind=flat.
+    if kind != 'flat' and not HAVE_PIL:
+        print('ERROR: %s 변환에 필요한 Pillow가 없어 .hlt를 만들지 않았습니다 '
+              '(일반 문서로 바꾸지 않음)' % KIND_LABEL[kind], file=sys.stderr)
+        return 1
+    if kind != 'flat':
         try:
             if convert_structured(src, dst,
                                   blocks if kind == 'opinion' else paras,
@@ -3093,9 +3260,14 @@ def convert_one(src, dst, kind=None):
             else:
                 done = False
         except Exception as e:
-            print('structured path failed (%r); falling back to flat' % e,
-                  file=sys.stderr)
+            print('structured path failed (%r)' % e, file=sys.stderr)
             done = False
+        if not done:
+            print('ERROR: %s 구조 변환에 실패해 .hlt를 만들지 않았습니다. '
+                  '일반 문서로 바꾸지 않습니다 (일반 문서로 변환하려면 문서 '
+                  '종류를 "일반 문서"로 지정하세요).' % KIND_LABEL[kind],
+                  file=sys.stderr)
+            return 1
         if done:
             # before the review export, which then also proves NKEditor
             # reads the compressed file
@@ -3108,6 +3280,10 @@ def convert_one(src, dst, kind=None):
             # outside the try: a review-file failure (an rtf still locked by
             # the editor) used to send a finished structured .hlt down the
             # flat path, which overwrote it
+            if kind == 'opinion':
+                # 의견서: no .rtf / .compare.docx (user rule 2026-11-19)
+                print('review: 의견서 - 검토 파일(.rtf/.compare.docx) 생략')
+                return 0
             try:
                 make_review(src, dst)
             except Exception as e:
@@ -3162,6 +3338,10 @@ def convert_one(src, dst, kind=None):
     elif IMAGE_CONVERT and FLAT_IMG_REPORT['ok']:
         print('images: 그림 %d개 모두 1비트 G4 300dpi TIFF 규격에 맞음'
               % len(set(FLAT_IMG_REPORT['ok'])))
+    if kind == 'opinion':
+        # 의견서 that fell back to flat: still no review files
+        print('review: 의견서 - 검토 파일(.rtf/.compare.docx) 생략')
+        return 0
     make_review(src, dst)
     return 0
 
@@ -3185,8 +3365,16 @@ def main():
     # the Explorer right-click wrapper passes this: its console closes on its
     # own after a successful conversion, which hid every review failure
     pause_on_review = '--pause-on-review-error' in sys.argv[1:]
-    global IMAGE_CONVERT
+    global IMAGE_CONVERT, MAKE_REVIEW
     IMAGE_CONVERT = '--no-image-convert' not in sys.argv[1:]
+    MAKE_REVIEW = '--no-review' not in sys.argv[1:]
+    if '--nk-visible' in sys.argv[1:]:
+        # read by nkwin at import - nothing has imported it yet
+        os.environ['NKEDITOR_VISIBLE'] = '1'
+    log_dir = None
+    for a in sys.argv[1:]:
+        if a.startswith('--log-dir='):
+            log_dir = a.split('=', 1)[1].strip('"')
     if not args:
         print('usage: docx2hlt.py input.docx [output.hlt] [more.docx ...]')
         print('  output omitted -> <input>.hlt written next to each input')
@@ -3194,7 +3382,13 @@ def main():
               '(--flat = --kind=flat)')
         print('  --no-image-convert  이미지 자동 변환 끄기: 그림을 1비트 300dpi '
               'G4 TIFF로 바꾸지 않고 원래 형식대로 넣음 (국내 출원 컬러 그림)')
+        print('  --no-review  검토 파일(.rtf/.compare.docx)을 만들지 않음')
+        print('  --nk-visible  NKEditor를 숨기지 않고 화면에 띄워 실행')
+        print('  --log-dir=DIR  실행 로그(NKEditor 자동화 단계 포함)를 '
+              'DIR\\<시각>_<파일>.log로 저장')
         return 2
+    if log_dir:
+        open_log(log_dir, args[0])
     # explicit output only in the classic 2-arg form; otherwise every arg is
     # a .docx and each writes <same name>.hlt in its own folder. Conversions
     # run sequentially — the structured path drives the NKEditor GUI.
@@ -3256,13 +3450,116 @@ def main():
                   % (os.path.basename(dst), ', '.join(map(str, pids))))
         print('  그 창에서 저장하면 새 .hlt를 덮어씁니다. 저장하지 말고 닫은 뒤 '
               '다시 여세요.')
-    if review_failed or review_noted or stale_views:
+    update_note = hidden_cleanup_report()
+    if review_failed or review_noted or stale_views or update_note:
         if pause_on_review:
             try:
                 input('\nEnter 키를 누르면 창이 닫힙니다...')
             except EOFError:
                 pass
+    if LOG_FH is not None:
+        LOG_FH.write('\nexit code %d (%s)\n'
+                     % (rc, time.strftime('%Y-%m-%d %H:%M:%S')))
+        LOG_FH.flush()
     return rc
+
+
+def hidden_cleanup_report():
+    """Say what the hidden-desktop runs had to kill (nkwin.CLEANUP_REPORT)
+    and whether a KIPO updater was among it. True when the user should act
+    (an update is waiting, or something could not be ended)."""
+    nkwin = sys.modules.get('nkwin')
+    if nkwin is None:
+        return False
+    killed, alive = [], []
+    for what, names in nkwin.CLEANUP_REPORT:
+        (alive if what == 'alive' else killed).extend(names)
+    updater = nkwin.UPDATE_SEEN or any(
+        n.lower() in nkwin._UPDATER_EXES for n in killed)
+    if killed:
+        print('hidden: 숨김 실행 후 남은 KIPO 프로그램 종료 - %s'
+              % ', '.join(sorted(set(killed))))
+    if updater:
+        print()
+        print('*** %s ***' % UPDATE_MARK)
+        print('  숨김 실행 중에는 KIPO 업데이트 안내에 답할 수 없어 업데이트 '
+              '프로그램을 닫았습니다.')
+        print('  NKEditor를 직접 실행해 업데이트를 진행한 뒤, 필요하면 다시 '
+              '변환하세요.')
+    if alive:
+        print()
+        print('*** 숨김 실행 후 종료되지 않은 프로그램이 있습니다: %s ***'
+              % ', '.join(sorted(set(alive))))
+        print('  작업 관리자에서 확인해 종료하세요.')
+    return bool(updater or alive)
+
+
+UPDATE_MARK = 'KIPO 업데이트가 있습니다'
+LOG_FH = None
+
+
+class _Tee(object):
+    """stdout/stderr -> console as is, and -> the log file with each '\\r'
+    progress redraw collapsed to its final state."""
+
+    def __init__(self, stream, fh):
+        self._s = stream
+        self._fh = fh
+        self._line = ''
+
+    def write(self, x):
+        n = self._s.write(x)
+        self._line += x
+        while '\n' in self._line:
+            ln, self._line = self._line.split('\n', 1)
+            ln = ln.rstrip('\r').split('\r')[-1]
+            try:
+                self._fh.write(ln.rstrip() + '\n')
+            except Exception:
+                pass
+        return n
+
+    def flush(self):
+        self._s.flush()
+        try:
+            self._fh.flush()
+        except Exception:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._s, name)
+
+
+def open_log(log_dir, first_src):
+    """Write this run's console output, plus nkwin's step trace, to
+    log_dir\\<YYYYMMDD-HHMMSS>_<first docx stem>.log. Logs older than 90
+    days there are deleted. A log that cannot be opened never stops the
+    conversion."""
+    global LOG_FH
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        cutoff = time.time() - 90 * 86400
+        for f in os.listdir(log_dir):
+            p = os.path.join(log_dir, f)
+            if f.endswith('.log') and os.path.getmtime(p) < cutoff:
+                os.remove(p)
+        stem = re.sub(r'[\\/:*?"<>|]', '_',
+                      os.path.splitext(os.path.basename(first_src))[0])[:80]
+        path = os.path.join(log_dir, '%s_%s.log'
+                            % (time.strftime('%Y%m%d-%H%M%S'), stem))
+        LOG_FH = io.open(path, 'w', encoding='utf-8')
+    except Exception as e:
+        print('WARNING: 로그 파일을 열지 못함 (%s): %s' % (log_dir, e),
+              file=sys.stderr)
+        return
+    LOG_FH.write('docx2hlt %s\nargs: %s\n\n'
+                 % (time.strftime('%Y-%m-%d %H:%M:%S'),
+                    ' '.join(sys.argv[1:])))
+    sys.stdout = _Tee(sys.stdout, LOG_FH)
+    sys.stderr = _Tee(sys.stderr, LOG_FH)
+    import nkwin
+    nkwin.LOG_FILE = LOG_FH
+    print('log -> %s' % path)
 
 
 if __name__ == '__main__':

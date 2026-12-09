@@ -11,6 +11,7 @@
 // Build (C# 5 - the .NET Framework compiler that ships with Windows):
 //   C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo
 //     /target:winexe /codepage:65001 /out:docx2hlt_gui.exe
+//     /win32icon:docx2hlt.ico
 //     /r:System.Windows.Forms.dll /r:System.Drawing.dll docx2hlt_gui.cs
 using System;
 using System.Collections.Generic;
@@ -46,6 +47,7 @@ class Job
     public string Dst;
     public ListViewItem Item;
     public bool Done;
+    public int OpenMode;     // "변환 후 열기" when the job started
 }
 
 class MainForm : Form
@@ -57,6 +59,8 @@ class MainForm : Form
     const string ReviewFailMark = "검토 파일(.rtf/.compare.docx)을 만들지 못했습니다";
     const string ReviewNoteMark = "비교 문서에 확인할 점이 있습니다";
     const string StaleViewMark = "이미 열려 있던 NKEditor 창";
+    const string UpdateMark = "KIPO 업데이트가 있습니다";
+    const string WordExe = @"C:\Program Files\Microsoft Office\Office16\WINWORD.EXE";
 
     readonly string here = AppDomain.CurrentDomain.BaseDirectory;
     readonly string iniPath = Path.Combine(
@@ -80,8 +84,11 @@ class MainForm : Form
     TextBox txtOut;
     Button btnBrowse, btnAdd, btnCancel, btnClear, btnOpen;
     ComboBox cmbKind;
-    CheckBox chkImg;
+    CheckBox chkImg, chkReview, chkVisible, chkLog;
+    ComboBox cmbOpen;
     ToolStripStatusLabel status;
+    // loading settings must not write them back half-loaded
+    bool loadingSettings;
 
     // log line state: docx2hlt.py redraws its progress line with '\r'
     int lineStart;
@@ -92,6 +99,9 @@ class MainForm : Form
     {
         startArgs = args;
         Text = "docx2hlt - DOCX를 HLT로 변환";
+        // title bar / taskbar: the icon built into the exe (/win32icon)
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+        catch { }
         Font = new Font("맑은 고딕", 9f);
         Size = new Size(960, 680);
         MinimumSize = new Size(640, 460);
@@ -143,7 +153,7 @@ class MainForm : Form
         grid.Dock = DockStyle.Fill;
         grid.AutoSize = true;
         grid.ColumnCount = 4;
-        grid.RowCount = 4;
+        grid.RowCount = 8;
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -191,6 +201,39 @@ class MainForm : Form
         grid.Controls.Add(chkImg, 1, 3);
         grid.SetColumnSpan(chkImg, 3);
         chkImg.CheckedChanged += delegate { SaveSettings(); };
+        // off: --no-review (no NKEditor RTF export, no Word compare: ~35 s)
+        grid.Controls.Add(MakeLabel("검토 파일:"), 0, 4);
+        chkReview = MakeCheck("검토 파일(.rtf/.compare.docx) 만들기 - 끄면 " +
+                              "한 건에 약 35초 빨라지지만 빠지거나 바뀐 글자를 " +
+                              "비교 문서로 확인할 수 없습니다", true);
+        grid.Controls.Add(chkReview, 1, 4);
+        grid.SetColumnSpan(chkReview, 3);
+        // on: --nk-visible (NKEditor on the normal desktop, minimized)
+        grid.Controls.Add(MakeLabel("NKEditor:"), 0, 5);
+        chkVisible = MakeCheck("NKEditor 창 보이기 - 평소에는 숨겨서 실행합니다. " +
+                               "변환이 막힐 때 화면에서 직접 보려면 켜세요", false);
+        grid.Controls.Add(chkVisible, 1, 5);
+        grid.SetColumnSpan(chkVisible, 3);
+        // on: --log-dir=%APPDATA%\docx2hlt\logs (90 days kept)
+        grid.Controls.Add(MakeLabel("로그:"), 0, 6);
+        chkLog = MakeCheck("실행 로그를 파일로 저장 (NKEditor 자동화 단계 포함, " +
+                           "90일 보관)", true);
+        grid.Controls.Add(chkLog, 1, 6);
+        grid.SetColumnSpan(chkLog, 2);
+        grid.Controls.Add(MakeButton("로그 폴더 열기", delegate { OpenLogFolder(); }), 3, 6);
+        grid.Controls.Add(MakeLabel("변환 후 열기:"), 0, 7);
+        cmbOpen = new ComboBox();
+        cmbOpen.DropDownStyle = ComboBoxStyle.DropDownList;
+        cmbOpen.Width = 260;
+        cmbOpen.Items.AddRange(new object[] {
+            "열지 않음",
+            ".hlt (NKEditor)",
+            "비교 문서 .compare.docx (Word)",
+            ".hlt와 비교 문서 모두" });
+        cmbOpen.SelectedIndex = 0;
+        cmbOpen.SelectedIndexChanged += delegate { SaveSettings(); };
+        grid.Controls.Add(cmbOpen, 1, 7);
+        grid.SetColumnSpan(cmbOpen, 2);
         opt.Controls.Add(grid);
         root.Controls.Add(opt, 0, 1);
         rbCustom.CheckedChanged += delegate { OutModeChanged(); };
@@ -252,6 +295,56 @@ class MainForm : Form
         l.AutoSize = true;
         l.Anchor = AnchorStyles.Left;
         return l;
+    }
+
+    CheckBox MakeCheck(string text, bool on)
+    {
+        var c = new CheckBox();
+        c.Text = text;
+        c.AutoSize = true;
+        c.Checked = on;
+        c.CheckedChanged += delegate { SaveSettings(); };
+        return c;
+    }
+
+    string LogDir
+    {
+        get { return Path.Combine(Path.GetDirectoryName(iniPath), "logs"); }
+    }
+
+    void OpenLogFolder()
+    {
+        Directory.CreateDirectory(LogDir);
+        Process.Start("explorer.exe", Q(LogDir));
+    }
+
+    // "변환 후 열기": 1 = .hlt in NKEditor, 2 = .compare.docx in Word, 3 = both.
+    // Only after a successful job; a missing compare doc (review off or
+    // failed) is skipped quietly.
+    void OpenResults(Job job, int mode)
+    {
+        try
+        {
+            if ((mode & 1) != 0 && File.Exists(job.Dst))
+            {
+                if (File.Exists(NkExe))
+                    Process.Start(NkExe, Q(job.Dst));
+                else
+                    Process.Start(new ProcessStartInfo(job.Dst) { UseShellExecute = true });
+            }
+            var cmp = Path.ChangeExtension(job.Dst, null) + ".compare.docx";
+            if ((mode & 2) != 0 && File.Exists(cmp))
+            {
+                if (File.Exists(WordExe))
+                    Process.Start(WordExe, Q(cmp));
+                else
+                    Process.Start(new ProcessStartInfo(cmp) { UseShellExecute = true });
+            }
+        }
+        catch (Exception e)
+        {
+            LogLine("결과 파일을 열지 못함: " + e.Message);
+        }
     }
 
     // ---------------------------------------------------------- startup
@@ -522,8 +615,14 @@ class MainForm : Form
         SetStatus(string.Format("변환 중 ({0}/{1}): {2}", done + 1, total,
                                 Path.GetFileName(job.Src)));
         var kind = KindArg();
-        var imgConvert = chkImg.Checked;
-        new Thread(delegate () { RunJob(job, kind, imgConvert); }) { IsBackground = true }.Start();
+        // options are read here, on the UI thread, when the job starts
+        var flags = (kind != null ? " --kind=" + kind : "") +
+                    (chkImg.Checked ? "" : " --no-image-convert") +
+                    (chkReview.Checked ? "" : " --no-review") +
+                    (chkVisible.Checked ? " --nk-visible" : "") +
+                    (chkLog.Checked ? " " + Q("--log-dir=" + LogDir) : "");
+        job.OpenMode = cmbOpen.SelectedIndex;
+        new Thread(delegate () { RunJob(job, flags); }) { IsBackground = true }.Start();
     }
 
     string ComputeDst(string src)
@@ -579,7 +678,7 @@ class MainForm : Form
 
     static string Q(string s) { return "\"" + s + "\""; }
 
-    void RunJob(Job job, string kind, bool imgConvert)
+    void RunJob(Job job, string flags)
     {
         var started = DateTime.Now;
         var output = new StringBuilder();
@@ -594,9 +693,7 @@ class MainForm : Form
             // the 2-argument form names the output; no --pause-on-review-error,
             // which would wait for Enter on a console nobody sees
             var args = pythonPrefix + Q(Path.Combine(here, "docx2hlt.py")) + " " +
-                       Q(job.Src) + " " + Q(job.Dst) +
-                       (kind != null ? " --kind=" + kind : "") +
-                       (imgConvert ? "" : " --no-image-convert");
+                       Q(job.Src) + " " + Q(job.Dst) + flags;
             using (var p = Process.Start(NewPsi(pythonExe, args)))
             {
                 proc = p;
@@ -655,11 +752,19 @@ class MainForm : Form
                 state += " - 열린 NKEditor 창 주의";
                 color = Color.DarkOrange;
             }
+            if (text.Contains(UpdateMark))
+            {
+                state += " - KIPO 업데이트 있음";
+                color = Color.DarkOrange;
+            }
             Finish(job, state + ", " + took, color, null);
+            if (job.OpenMode > 0)
+                OpenResults(job, job.OpenMode);
         }
         else
             Finish(job, "실패 (코드 " + code + "), " + took, Color.Firebrick,
-                   "로그를 확인하세요");
+                   text.Contains(UpdateMark) ? "KIPO 업데이트가 있습니다 - 로그를 확인하세요"
+                                             : "로그를 확인하세요");
         StartNext();
     }
 
@@ -885,38 +990,56 @@ class MainForm : Form
         {
             if (!File.Exists(iniPath))
                 return;
-            string mode = null, dir = null, img = null;
+            var kv = new Dictionary<string, string>();
             foreach (var line in File.ReadAllLines(iniPath, Encoding.UTF8))
             {
                 var i = line.IndexOf('=');
                 if (i <= 0) continue;
-                var key = line.Substring(0, i).Trim();
-                var val = line.Substring(i + 1).Trim();
-                if (key == "out_mode") mode = val;
-                else if (key == "out_dir") dir = val;
-                else if (key == "image_convert") img = val;
+                kv[line.Substring(0, i).Trim()] = line.Substring(i + 1).Trim();
             }
-            if (!string.IsNullOrEmpty(dir))
-                txtOut.Text = dir;
-            if (mode == "custom" && txtOut.Text.Length > 0)
+            string v;
+            // every control's change handler saves the settings; while they
+            // are being set from the file that would write back a half-loaded
+            // state (an older version lost its later keys that way)
+            loadingSettings = true;
+            if (kv.TryGetValue("out_dir", out v) && v.Length > 0)
+                txtOut.Text = v;
+            if (kv.TryGetValue("out_mode", out v) && v == "custom" &&
+                txtOut.Text.Length > 0)
                 rbCustom.Checked = true;
-            // after the folder fields: its CheckedChanged saves the settings
-            if (img == "0")
-                chkImg.Checked = false;
+            if (kv.TryGetValue("image_convert", out v))
+                chkImg.Checked = v != "0";
+            if (kv.TryGetValue("make_review", out v))
+                chkReview.Checked = v != "0";
+            if (kv.TryGetValue("nk_visible", out v))
+                chkVisible.Checked = v == "1";
+            if (kv.TryGetValue("save_log", out v))
+                chkLog.Checked = v != "0";
+            int n;
+            if (kv.TryGetValue("open_after", out v) && int.TryParse(v, out n) &&
+                n >= 0 && n < cmbOpen.Items.Count)
+                cmbOpen.SelectedIndex = n;
         }
         catch { }
+        finally { loadingSettings = false; }
         txtOut.Enabled = btnBrowse.Enabled = rbCustom.Checked;
     }
 
     void SaveSettings()
     {
+        if (loadingSettings)
+            return;
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(iniPath));
             File.WriteAllLines(iniPath, new[] {
                 "out_mode=" + (rbCustom.Checked ? "custom" : "same"),
                 "out_dir=" + txtOut.Text,
-                "image_convert=" + (chkImg.Checked ? "1" : "0") }, Encoding.UTF8);
+                "image_convert=" + (chkImg.Checked ? "1" : "0"),
+                "make_review=" + (chkReview.Checked ? "1" : "0"),
+                "nk_visible=" + (chkVisible.Checked ? "1" : "0"),
+                "save_log=" + (chkLog.Checked ? "1" : "0"),
+                "open_after=" + cmbOpen.SelectedIndex }, Encoding.UTF8);
         }
         catch { }
     }

@@ -70,7 +70,8 @@ Kind detection (`detect_kind`), first match wins:
    (`P0000001-KR0`, `-KR1`, `_KR_`) -> spec (KR working drafts sometimes
    carry PCT headings but were filed as domestic specs); PCT-only headings
    (【청구의 범위】, 【기술적 해결방법】, 【발명의 실시를 위한 형태】,
-   【발명의 실시를 위한 최선의 형태】, 【산업상 이용가능성】) -> pct; else spec;
+   【발명의 실시를 위한 최선의 형태】) -> pct; else spec (【산업상
+   이용가능성】 is no cue: the domestic form has that item too);
 4. otherwise flat.
 
 English ST.36 headings (at least 3, outnumbering the Korean ones) mean
@@ -87,8 +88,10 @@ the Drawings】) are not items: the line stays as plain `[...]` text inside
 the section before it, and the run reports each one as a warning. Body
 text right under a container heading (【청구범위】, 【도면】, 【요약서】,
 【CLAIMS】, ...) that is not a numbered claim has no XML slot and is also
-reported. 【수학식 N】 / 【표 N】 / 【Equation N】 / 【Table N】 lines are
-plain items and are not reported.
+reported. 【수학식 N】 / 【표 N】 / 【화학식 N】 lines become items in
+domestic specs (see below); in PCT, and in a domestic spec when no
+picture follows, they stay `[ ]` lines (only the domestic fallback is
+reported). 【Equation N】 / 【Table N】 lines are not reported.
 
 ## Usage
 
@@ -134,6 +137,22 @@ folder is enough to install it on another PC.
 - 문서 종류: 자동 판별 by default; the other entries pass `--kind=...`.
 - 이미지 자동 변환 (checked by default, kept in `gui.ini` as
   `image_convert`): unchecked passes `--no-image-convert` (see Images).
+- 검토 파일 (checked by default, `make_review`): unchecked passes
+  `--no-review` - no `.rtf` / `.compare.docx`, about 35 s less per file.
+- NKEditor 창 보이기 (unchecked by default, `nk_visible`): checked passes
+  `--nk-visible` - NKEditor runs on the normal desktop, minimized,
+  instead of the hidden one.
+- 로그 (checked by default, `save_log`): passes
+  `--log-dir=%APPDATA%\docx2hlt\logs`; each run writes
+  `<YYYYMMDD-HHMMSS>_<docx name>.log` there - the console output with
+  progress redraws collapsed, plus nkwin's step trace (dialogs, save
+  paths, hidden-desktop clean-up) that the console shows only with
+  `NKWIN_DEBUG=1`. Logs older than 90 days are deleted. 로그 폴더 열기
+  opens the folder.
+- 변환 후 열기 (`open_after`: 0 열지 않음, 1 .hlt in NKEditor, 2
+  .compare.docx in Word, 3 both): after a successful conversion.
+- Every option is saved in `gui.ini` as soon as it changes and restored
+  at the next start.
 - Python: `python\python.exe` in this folder when bundled, otherwise
   `python.exe` on PATH (the WindowsApps store stub is skipped), then the
   `py` launcher. The window logs which one it uses and whether Pillow is
@@ -235,13 +254,47 @@ not synthesized by hand:
    - `abstract-figure`'s `<figref num>` is resolved against the figure
      numbers actually emitted (docx "도 3" that split into 3a/3b
      resolves to a real figure; a dangling reference also breaks export).
-   - `【수학식 N】`/`【표 N】`/`【화학식 N】` etc. are NOT emitted as KIPO
-     식별항목 — their content (linear text) can't satisfy the PIC/TABLE
-     type check (S-009) and styled markers trip E-260. They are written
-     as plain `[수학식 N]` text and the equation/table itself is an
-     inline `<img>` inside the body `<p>`. Mid-paragraph `【…】` are
-     likewise rewritten to `[…]` (E-204/205/206 forbid the brackets
-     outside real identification items).
+   - Description items besides the sections above (domestic spec, per
+     `Epasl\INCLUDE\Schema\PatentCAFDOC.xsd`): 【선행기술문헌】
+     `<citation-list>` holding 【특허문헌】 `<patent-literature>` and
+     【비특허문헌】 `<non-patent-literature>`; 【실시예】/【실시예 N】
+     `<embodiments-example ex-num>` inside the embodiments section (a bare
+     【실시예】 with no embodiments section open is that section);
+     【부호의 설명】 `<reference-signs-list>`; 【산업상 이용가능성】
+     `<industrial-applicability>`; 【수탁번호】
+     `<reference-to-deposited-biological-material>`; 【서열목록 자유텍스트】
+     `<sequence-list-text>`. The last four follow the docx order. All were
+     checked to come back as items with their text in NKEditor's RTF export
+     (2026-11-16). 【부호의 설명】 used to be folded into 도면의 간단한 설명
+     and the others written as plain [ ] lines.
+     NKEditor shows `<tech-problem>` as 【해결하려는 과제】, so a docx
+     【해결하고자 하는 과제】 comes back under that name; the schema's
+     `<tech-problem-for-soultion>` imports with no heading at all.
+     In 국문/영문 PCT documents these items stay [ ] lines (with a
+     warning): the PCT form has no such items - an import shows no heading,
+     folds the text into the item before and drops non-patent-literature
+     text entirely (`PCT_NO_ITEM`).
+   - **【수학식 N】 / 【표 N】 / 【화학식 N】 (domestic specs)**: a line
+     holding only the label, followed by a paragraph holding only a
+     picture (a rendered OMML equation, a rendered table, an image), or
+     the label and the picture in one paragraph, becomes
+     `<p num><maths|tables|chemistry num="N"><img/></...></p>` (CAFCommon.xsd;
+     `<maths>` and `<chemistry>` take one image, `<tables>` several). The
+     label paragraph itself is not written - the element is the item.
+     Checked in NKEditor's RTF export (2026-11-16): 【수학식 3】, 【표 1】
+     and 【화학식 1】 come back as items with their pictures. When the
+     next paragraph is text (an equation typed as plain text), mixes text
+     and pictures, has more than one picture for 수학식/화학식, or is a
+     heading, the label stays a plain `[수학식 N]` line with a warning:
+     the item's content must be a picture or table (S-009). 【반응식 N】
+     is not an item and stays `[ ]` without a warning.
+   - In 국문/영문 PCT documents (and in claims) these labels stay plain
+     `[수학식 N]` text and the equation/table is an inline `<img>` inside
+     the body `<p>`: the earlier inference that ePCT's PDF breaks lines
+     at such items is not verified, so PCT keeps the old form.
+     Mid-paragraph `【…】` are rewritten to `[…]` everywhere
+     (E-204/205/206 forbid the brackets outside real identification
+     items).
    - Images keep their position inside paragraphs (`<img>` spliced at
      the original text offset) — only images under a `【도 N】` heading
      become `<drawings><figure>` elements. `he`/`wi` are clamped to the
@@ -313,9 +366,35 @@ not synthesized by hand:
 
 NKEditor 6.3 is not single-instance: every launch is a separate process
 with its own window, even when the user already has NKEditor open. The
-driver therefore starts its own editors minimized without activation
-(`SW_SHOWMINNOACTIVE`), so they do not pop up over the user's window,
-and it never sends anything to an editor it did not start. If an editor
+driver therefore starts its own editors on a hidden desktop
+(`CreateDesktop("docx2hlt")` in the interactive window station; the
+driving thread joins it with `SetThreadDesktop` while it works, because
+`EnumWindows` only sees the calling thread's desktop). Nothing on that
+desktop is ever shown and it has no taskbar, but the windows are real,
+so the same message-driven automation works there. Whatever editor of
+ours is still running afterwards is killed, since nobody could see or
+close it. A hidden run that fails is retried once on the normal desktop
+(minimized without activation, `SW_SHOWMINNOACTIVE`), where an
+unexpected prompt can at least be seen; `NKEDITOR_VISIBLE=1` skips the
+hidden desktop altogether. NKEditor starts KIPO's auto-updater itself
+(`CheckUp.exe` -> `Update.exe` -> `Update2.exe` under `C:\KipoNet`), so
+on the hidden desktop its "자동업데이트" prompt would wait for a click
+nobody can give. Every wait loop therefore checks for a window of one of
+those programs there; when one shows up, the updater (still at its
+prompt, before copying anything) and our editor are killed, and the work
+is redone on the normal desktop, where the editor starts the updater
+again and the user can answer it. The rest of that run stays visible.
+A windowless updater (`CheckUp.exe` still busy when our editor is done)
+would outlive the run unseen, so the wait loops also record every process
+our hidden editor starts, by parent PID and transitively (an orphan keeps
+its dead parent's PID). When the run ends, whatever of that tree is still
+alive and lives under `C:\KipoNet` is killed, and the tree is checked
+again to confirm it is gone; a KIPO window an earlier, cut-short run left
+on the hidden desktop is killed before the next hidden run starts. The
+run summary says what was killed, and that an update is waiting when an
+updater was among it (the right-click console then waits for Enter;
+the GUI marks the row "KIPO 업데이트 있음"). The driver never sends anything to an editor
+it did not start. If an editor
 the user already had open shows the output `.hlt`, that window still
 holds the pre-conversion document; the run says so at the end (and the
 right-click wrapper waits for Enter), because saving there would
@@ -435,7 +514,8 @@ survive a CP949-encoded `.hlt`.
 
 ## Review artifacts (automatic)
 
-Every conversion additionally produces, next to the `.hlt`:
+Every conversion except a 의견서 (opinion, including one that fell back
+to flat) additionally produces, next to the `.hlt`:
 
 - `<name>.rtf` — the generated `.hlt` re-opened in NKEditor and saved
   as RTF. This is *what the editor actually ended up holding*.
