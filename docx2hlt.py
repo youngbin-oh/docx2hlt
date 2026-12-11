@@ -799,6 +799,16 @@ def iter_paragraphs(parent, styles, rels, media, eqs=None,
             if depth == 0 and tbls is not None and tstate is not None:
                 tstate[0] += 1
                 hit = tbls.get(tstate[0])
+            if depth == 0 and NATIVE_TABLES:
+                # 표로 넣기: the table itself, for a 【표 N】 item (see
+                # build_patent_xml); a paragraph with no runs or images
+                # that carries it in its props
+                if tstate is not None and tbls is None:
+                    tstate[0] += 1
+                blk = table_block(child, styles, rels, media, eqs)
+                blk['ord'] = tstate[0] if tstate is not None else 0
+                yield ([], [], {'table': blk})
+                continue
             if hit:
                 imgs = []
                 for k, (tif, w_mm, h_mm) in enumerate(hit):
@@ -838,30 +848,104 @@ def iter_blocks(parent, styles, rels, media, eqs=None):
             if content is not None:
                 yield from iter_blocks(content, styles, rels, media, eqs)
         elif child.tag == W + 'tbl':
-            grid = []
-            tg = child.find(W + 'tblGrid')
-            if tg is not None:
-                for gc in tg.findall(W + 'gridCol'):
-                    v = gc.get(W + 'w') or '0'
-                    grid.append(int(v) if v.isdigit() else 0)
-            rows = []
-            for tr in child.findall(W + 'tr'):
-                cells = []
-                for tc in tr.findall(W + 'tc'):
-                    span, vm = 1, None
-                    tcpr = tc.find(W + 'tcPr')
-                    if tcpr is not None:
-                        gs = tcpr.find(W + 'gridSpan')
-                        if gs is not None and (gs.get(W + 'val') or '').isdigit():
-                            span = max(1, int(gs.get(W + 'val')))
-                        v = tcpr.find(W + 'vMerge')
-                        if v is not None:
-                            vm = v.get(W + 'val') or 'continue'
-                    cells.append({'paras': list(iter_paragraphs(
-                        tc, styles, rels, media, eqs, depth=1)),
-                        'span': span, 'vmerge': vm})
-                rows.append(cells)
-            yield 'tbl', {'grid': grid, 'rows': rows}
+            yield 'tbl', table_block(child, styles, rels, media, eqs)
+
+
+def table_block(tbl, styles, rels, media, eqs=None):
+    """A w:tbl as {'grid': [dxa..], 'rows': [[cell..]..]}; cell =
+    {'paras': [...], 'span': n, 'vmerge': None|'restart'|'continue'}.
+    Nested tables flatten into their cell's paragraphs."""
+    grid = []
+    tg = tbl.find(W + 'tblGrid')
+    if tg is not None:
+        for gc in tg.findall(W + 'gridCol'):
+            v = gc.get(W + 'w') or '0'
+            grid.append(int(v) if v.isdigit() else 0)
+    rows = []
+    for tr in tbl.findall(W + 'tr'):
+        cells = []
+        for tc in tr.findall(W + 'tc'):
+            span, vm = 1, None
+            tcpr = tc.find(W + 'tcPr')
+            if tcpr is not None:
+                gs = tcpr.find(W + 'gridSpan')
+                if gs is not None and (gs.get(W + 'val') or '').isdigit():
+                    span = max(1, int(gs.get(W + 'val')))
+                v = tcpr.find(W + 'vMerge')
+                if v is not None:
+                    vm = v.get(W + 'val') or 'continue'
+            cells.append({'paras': list(iter_paragraphs(
+                tc, styles, rels, media, eqs, depth=1)),
+                'span': span, 'vmerge': vm})
+        rows.append(cells)
+    return {'grid': grid, 'rows': rows}
+
+
+def oasis_table(t, inline, ns=None, br='<br/>', width=None):
+    """OASIS exchange-table XML of a table_block: <table><tgroup cols>
+    <colspec colwidth/>... <tbody><row><entry ...>. Column widths in
+    1/1800 inch (NKEditor's own unit in an exported 의견서), shrunk to
+    `width` when wider. inline(runs, images) renders a cell paragraph;
+    the paragraphs of a cell are joined with `br`. Vertical merges become
+    morerows, horizontal ones namest/nameend. ns: the xmlns of <tgroup>
+    (the KIPO schemas take the OASIS namespace there; the PCT DTD has
+    none)."""
+    width = width or OPN_TABLE_WIDTH
+    rows = t['rows']
+    ncol = max([len(t['grid'])] +
+               [sum(c['span'] for c in r) for r in rows] or [1])
+    grid = (t['grid'] + [0] * ncol)[:ncol]
+    if not any(grid):
+        grid = [1] * ncol
+    grid = [g or max(1, sum(grid) // ncol) for g in grid]
+    widths = [g * 1800 // 1440 for g in grid]      # dxa -> 1/1800 inch
+    if sum(widths) > width:
+        widths = [w * width // sum(widths) for w in widths]
+    pos = []                          # per row: [(col, cell)]
+    for r in rows:
+        col, lst = 1, []
+        for c in r:
+            lst.append((col, c))
+            col += c['span']
+        pos.append(lst)
+    L = ['<table>', '<tgroup%s cols="%d">' % (
+        " xmlns='%s'" % ns if ns else '', ncol)]
+    for i, w in enumerate(widths):
+        L.append('<colspec colnum="%d" colname="col%d" colwidth="%d"/>'
+                 % (i + 1, i + 1, max(1, w)))
+    L.append('<tbody>')
+    for ri, lst in enumerate(pos):
+        L.append('<row>')
+        for col, c in lst:
+            if c['vmerge'] == 'continue':
+                continue
+            more = 0
+            if c['vmerge'] == 'restart':
+                for below in pos[ri + 1:]:
+                    if any(bc == col and b['vmerge'] == 'continue'
+                           for bc, b in below):
+                        more += 1
+                    else:
+                        break
+            parts = [inline(runs, imgs) for runs, imgs, _pp in c['paras']]
+            while parts and not parts[-1].strip():
+                parts.pop()
+            first_pp = c['paras'][0][2] if c['paras'] else None
+            jc = (first_pp or {}).get('jc')
+            a = {PALIGN_CENTER: 'center', PALIGN_RIGHT: 'right'}.get(
+                jc, 'justify')
+            attrs = 'align="%s"' % a
+            if c['span'] > 1:
+                attrs += ' namest="col%d" nameend="col%d"' % (
+                    col, col + c['span'] - 1)
+            else:
+                attrs += ' colname="col%d"' % col
+            if more:
+                attrs += ' morerows="%d"' % more
+            L.append('<entry %s>%s</entry>' % (attrs, br.join(parts)))
+        L.append('</row>')
+    L.append('</tbody></tgroup></table>')
+    return ''.join(L)
 
 
 # --- KIPO structured-document support -------------------------------------
@@ -1219,6 +1303,20 @@ PCT_NO_ITEM = ('citation', 'patlit', 'npatlit', 'refsigns', 'deposit',
 OBJ_HEAD = re.compile(r'^【\s*(수학식|표|화학식)\s*(\d+[A-Za-z]?)\s*】$')
 OBJ_TAG = {'수학식': 'maths', '표': 'tables', '화학식': 'chemistry'}
 OBJ_NAME = {v: k for k, v in OBJ_TAG.items()}
+# Tables. A 【표 N】 item must hold a real table: 제출파일 변환 fails when
+# its content is not one (user report 2026-12-12). So
+#   TABLE_MODE 'image' (표를 그림으로): every table is a picture paragraph
+#     and every 【표 N】 label becomes a plain [표 N] line;
+#   TABLE_MODE 'table' (표를 표로): every top-level body table becomes a
+#     <tables num="N"><table> item - numbered by the 【표 N】 label right
+#     before it (a caption line or two between them is kept in front of
+#     the item), else by the next free number - in domestic and PCT
+#     documents alike. A 【표 N】 with no table after it becomes [표 N].
+# NATIVE_TABLES: TABLE_MODE 'table' for a spec/pct/pct_en conversion.
+TABLE_MODE = 'image'
+NATIVE_TABLES = False
+TBL_LABEL = re.compile(r'^【\s*(표|table)\s*(\d+[A-Za-z]?)\s*】$', re.I)
+TBL_CAPTION_MAX = 2       # caption lines allowed between a label and its table
 PCT_TAG = {
     'drawdesc': 'description-of-drawings', 'bestmode': 'best-mode',
     'embodiments': 'mode-for-invention',
@@ -1479,18 +1577,94 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
     # -> <maths|tables|chemistry num> (the item's content must be a picture
     # or table, S-009). obj_pending = (tag, num, label runs) until then.
     obj_pending = [None]
+    obj_buf = []            # caption lines between a 【표 N】 and its table
+    native = NATIVE_TABLES
+    # numbers already taken by 【표 N】 labels: an unlabelled table gets
+    # the next number none of them uses
+    lab_nums = set()
+    for r_, i_, p_ in paras:
+        m_ = TBL_LABEL.match(''.join(x[0] for x in r_).strip())
+        if m_:
+            lab_nums.add(m_.group(2).upper())
+    tbl_last = [0]
+    plain_labels = []       # 【표 N】 written as [표 N]
+    auto_nums = []          # (ordinal, number) of tables numbered here
+    body_ok = lambda: bool(cur) and cur not in ('title', 'claim', 'figure',
+                                                'absfig')
 
     def flush_obj(why):
         """The label never got its picture: keep it as a plain [ ] line."""
         tag, num, lab = obj_pending[0]
         obj_pending[0] = None
         add(cur, unmark(lab), [])
-        WARNINGS.append('【%s %s】: %s - 항목으로 만들지 않고 [ ] 줄로 둠'
-                        % (OBJ_NAME[tag], num, why))
+        if tag == 'tables':
+            plain_labels.append(num)
+        else:
+            WARNINGS.append('【%s %s】: %s - 항목으로 만들지 않고 [ ] 줄로 둠'
+                            % (OBJ_NAME[tag], num, why))
+        for b in obj_buf:
+            add(cur, *b)
+        del obj_buf[:]
 
-    for runs, images, pp in paras:
+    def table_item(num, blk):
+        if num.isdigit():
+            tbl_last[0] = max(tbl_last[0], int(num))
+        add(cur, {'obj': 'tables', 'num': num, 'table': blk}, [])
+
+    def next_num():
+        n = tbl_last[0] + 1
+        while str(n) in lab_nums:
+            n += 1
+        tbl_last[0] = n
+        return str(n)
+
+    work = list(paras)
+    k_ = 0
+    while k_ < len(work):
+        runs, images, pp = work[k_]
+        k_ += 1
         text = ''.join(r[0] for r in runs)
         sec = canon_xml_section(text, en)
+        blk = (pp or {}).get('table')
+        if obj_pending[0] and obj_pending[0][0] == 'tables':
+            if blk is not None:
+                tag, num, _lab = obj_pending[0]
+                obj_pending[0] = None
+                for b in obj_buf:       # captions stay in front of the item
+                    add(cur, *b)
+                del obj_buf[:]
+                table_item(num, blk)
+                continue
+            if (sec is None and text.strip() and not images
+                    and len(obj_buf) < TBL_CAPTION_MAX
+                    and not TBL_LABEL.match(text.strip())
+                    and not OBJ_HEAD.match(text.strip())):
+                obj_buf.append((unmark(runs), images, centered(pp)))
+                continue
+            if sec is not None or text.strip() or images:
+                flush_obj('')
+        if blk is not None:
+            if native and body_ok():
+                num = next_num()
+                auto_nums.append((blk.get('ord', 0), num))
+                table_item(num, blk)
+                continue
+            # a table where no 【표 N】 item can stand (claims, title,
+            # drawings): its cell paragraphs, as before
+            WARNINGS.append('표(문서의 %d번째)가 【%s】 안에 있어 표로 넣지 못하고 '
+                            '칸의 글자를 문단으로 풀어 넣음'
+                            % (blk.get('ord', 0), {'claim': '청구항',
+                               'title': '발명의 명칭', 'figure': '도면',
+                               'absfig': '대표도'}.get(cur, cur or '?')))
+            cells = []
+            for row in blk['rows']:
+                for c in row:
+                    if c['vmerge'] == 'continue':
+                        continue
+                    for r_, i_, p_ in c['paras']:
+                        cells.append((r_, i_, dict(p_ or {}, cell=True)))
+            work[k_:k_] = cells
+            continue
         if obj_pending[0] and (sec is not None or text.strip() or images):
             if sec is None and not text.strip() and images and (
                     obj_pending[0][0] == 'tables' or len(images) == 1):
@@ -1503,9 +1677,17 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
                       '항목이 됨)' if not images else
                       '다음 문단에 그림과 글자가 섞임' if text.strip() else
                       '다음 문단의 그림이 %d개 (1개여야 함)' % len(images))
+        mt = (TBL_LABEL.match(text.strip())
+              if sec is None and body_ok() else None)
+        if mt:
+            if native and not images:
+                obj_pending[0] = ('tables', mt.group(2), runs)
+                continue
+            # no real table goes with it (표를 그림으로, or a label and a
+            # picture in one paragraph): a plain [표 N] line - see TABLE_MODE
+            plain_labels.append(mt.group(2))
         mo = (OBJ_HEAD.match(text.strip())
-              if not pct and sec is None and cur and
-              cur not in ('title', 'claim', 'figure', 'absfig') else None)
+              if not mt and not pct and sec is None and body_ok() else None)
         if mo:
             tag = OBJ_TAG[mo.group(1)]
             if not images:
@@ -1618,6 +1800,17 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
             dropped.append((container or cur or '?', text.strip()))
     if obj_pending[0]:
         flush_obj('문서 끝에 그림이 없음')
+    if plain_labels:
+        TBL_NOTES.append(
+            '【표 N】 %d개를 [표 N]으로 바꿈 (%s) - 【표 N】 항목에는 실제 표가 '
+            '와야 하는데 %s' % (len(plain_labels), ', '.join(
+                '표 %s' % n for n in plain_labels[:12]) +
+                (' 외' if len(plain_labels) > 12 else ''),
+                '뒤에 표가 없음' if native else '표를 그림으로 넣었음'))
+    for ordn, num in auto_nums:
+        TBL_NOTES.append('표(문서의 %d번째): 앞에 【%s N】이 없음 - 【%s %s】 '
+                         '항목으로 넣음' % (ordn, 'Table' if en else '표',
+                                        'Table' if en else '표', num))
 
     if not seen_heading:
         return None                     # not a patent-sectioned doc
@@ -1746,6 +1939,13 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
                 CENTER_PARAS.append(('p', n, key, body.count('<img ')))
 
         for runs, images, center in buckets.get(bucket, []):
+            if isinstance(runs, dict) and 'table' in runs:
+                # 【표 N】 item with the table itself (표를 표로)
+                rows.append('<p num="%04d"><tables num="%s">%s</tables></p>' % (
+                    counter(), _esc(runs['num']), oasis_table(
+                        runs['table'], runs_with_imgs,
+                        None if pct else OASIS_NS)))
+                continue
             if isinstance(runs, dict):
                 # 【수학식 N】-style item: the element alone in its <p>
                 inner = ''.join(img_ref(t, cx, cy) for t, cx, cy, _p in images)
@@ -2063,63 +2263,8 @@ def build_opinion_xml(src, blocks, outdir, imgfiles, xml_name='opinion.xml'):
         return {PALIGN_CENTER: 'CENTER', PALIGN_RIGHT: 'RIGHT'}.get(jc, default)
 
     def table(t):
-        rows = t['rows']
-        ncol = max([len(t['grid'])] +
-                   [sum(c['span'] for c in r) for r in rows] or [1])
-        grid = (t['grid'] + [0] * ncol)[:ncol]
-        if not any(grid):
-            grid = [1] * ncol
-        grid = [g or max(1, sum(grid) // ncol) for g in grid]
-        # dxa (1/1440 in) -> 1/1800 in; shrink a table wider than the page
-        widths = [g * 1800 // 1440 for g in grid]
-        if sum(widths) > OPN_TABLE_WIDTH:
-            widths = [w * OPN_TABLE_WIDTH // sum(widths) for w in widths]
-        # vertical merges: a 'restart' cell spans every 'continue' cell
-        # below it in the same grid column
-        pos = []                          # per row: [(col, cell)]
-        for r in rows:
-            col, lst = 1, []
-            for c in r:
-                lst.append((col, c))
-                col += c['span']
-            pos.append(lst)
-        L = ['<P indent="0" align="LEFT">',
-             "<table><tgroup xmlns='%s' cols=\"%d\">" % (OASIS_NS, ncol)]
-        for i, w in enumerate(widths):
-            L.append('<colspec colnum="%d" colname="col%d" colwidth="%d"/>'
-                     % (i + 1, i + 1, max(1, w)))
-        L.append('<tbody>')
-        for ri, lst in enumerate(pos):
-            L.append('<row>')
-            for col, c in lst:
-                if c['vmerge'] == 'continue':
-                    continue
-                more = 0
-                if c['vmerge'] == 'restart':
-                    for below in pos[ri + 1:]:
-                        if any(bc == col and b['vmerge'] == 'continue'
-                               for bc, b in below):
-                            more += 1
-                        else:
-                            break
-                parts = [inline(runs, imgs) for runs, imgs, _pp in c['paras']]
-                while parts and not parts[-1].strip():
-                    parts.pop()
-                first_pp = c['paras'][0][2] if c['paras'] else None
-                a = {'CENTER': 'center', 'RIGHT': 'right'}.get(
-                    align(first_pp, ''), 'justify')
-                attrs = 'align="%s"' % a
-                if c['span'] > 1:
-                    attrs += ' namest="col%d" nameend="col%d"' % (
-                        col, col + c['span'] - 1)
-                else:
-                    attrs += ' colname="col%d"' % col
-                if more:
-                    attrs += ' morerows="%d"' % more
-                L.append('<entry %s>%s</entry>' % (attrs, '<BR/>'.join(parts)))
-            L.append('</row>')
-        L.append('</tbody></tgroup></table></P>')
-        return '\n'.join(L)
+        return ('<P indent="0" align="LEFT">' +
+                oasis_table(t, inline, OASIS_NS, '<BR/>') + '</P>')
 
     body = []
     for kind, item in blocks:
@@ -3503,7 +3648,7 @@ def compress_hlt(path):
         tmp = path + '.d2hz'
         with open(tmp, 'wb') as f:
             f.write(bytes(head) + packed)
-        os.replace(tmp, path)
+        replace_retry(tmp, path)
         print('hlt: 본문 압축 (NKEditor 압축 저장이 꺼져 있었음) %.1f MB -> %.1f MB'
               % (len(data) / 1e6, (HLT_BODY_OFFSET + len(packed)) / 1e6))
     except Exception as e:
@@ -3713,8 +3858,27 @@ def center_hlt_paragraphs(path, targets):
         tmp = path + '.d2hc'
         with open(tmp, 'wb') as f:
             f.write(data[:HLT_BODY_OFFSET] + out)
-        os.replace(tmp, path)
+        replace_retry(tmp, path)
     return done, missed
+
+
+def replace_retry(tmp, path, tries=20):
+    """os.replace(tmp, path), retried for a few seconds: a .hlt that was
+    just written is often held open for a moment by Dropbox or the virus
+    scanner ("액세스가 거부되었습니다", seen on a 0.7 MB PCT .hlt,
+    2026-12-12). tmp is removed when it still fails."""
+    for k in range(tries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if k == tries - 1:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.25 + 0.05 * k)
 
 
 def fix_rtf(path):
@@ -3856,7 +4020,13 @@ def convert_one(src, dst, kind=None):
         print('  보정서는 .fin에서 만드는 문서라 구조 변환 대상이 아닙니다 - '
               '일반 문서로 변환합니다.')
         kind = 'flat'
-    eqs, tbls = render_objects(src, imgdir, tables=(kind != 'opinion'))
+    global NATIVE_TABLES
+    NATIVE_TABLES = (TABLE_MODE == 'table'
+                     and kind in ('spec', 'pct', 'pct_en'))
+    if NATIVE_TABLES:
+        print('tables: 표를 표로 넣음 (그림으로 바꾸지 않음)')
+    eqs, tbls = render_objects(src, imgdir, tables=(
+        kind != 'opinion' and not NATIVE_TABLES))
     if kind == 'opinion':
         blocks, imgfiles = parse_docx(src, imgdir, eqs, blocks=True)
         paras = None            # flat fallback re-parses on demand
@@ -3911,6 +4081,7 @@ def convert_one(src, dst, kind=None):
 
     write_report()
     n_warn = len(WARNINGS)
+    n_notes = len(TBL_NOTES)
 
     # Patent / PCT / 의견서 docs go through the real structured path: emit the
     # KIPO xml for that kind, let NKEditor build the element tree, then save
@@ -3937,10 +4108,13 @@ def convert_one(src, dst, kind=None):
                             'PCT 출원인데 이미지 자동 변환이 꺼져 있어 흑백이 '
                             '아닌 그림 %d개가 그대로 들어감 (PCT는 흑백만 허용): '
                             '%s' % (len(kept), ', '.join(kept[:10])))
-                if len(WARNINGS) > n_warn or img_lines:
+                if len(WARNINGS) > n_warn or img_lines or \
+                        len(TBL_NOTES) > n_notes:
                     # the XML build / PCT kind step can add warnings
                     for w in WARNINGS[n_warn:]:
                         print('WARNING: %s' % w, file=sys.stderr)
+                    for ln in TBL_NOTES[n_notes:]:
+                        print('  ' + ln)
                     if img_lines:
                         print('images: ' + img_lines[0])
                     write_report()
@@ -4037,6 +4211,22 @@ def convert_one(src, dst, kind=None):
     return 0
 
 
+def gui_setting(key, default=None):
+    """A value docx2hlt_gui.exe saved in %APPDATA%\\docx2hlt\\gui.ini
+    (key=value lines, UTF-8), or `default`."""
+    try:
+        path = os.path.join(os.environ.get('APPDATA', ''), 'docx2hlt',
+                            'gui.ini')
+        with open(path, encoding='utf-8-sig') as f:
+            for line in f:
+                k, sep, v = line.partition('=')
+                if sep and k.strip() == key:
+                    return v.strip() or default
+    except OSError:
+        pass
+    return default
+
+
 def main():
     # console is cp949 on stock Korean Windows — non-representable chars in
     # log messages (em dash, …) must not crash the run mid-conversion
@@ -4056,7 +4246,16 @@ def main():
     # the Explorer right-click wrapper passes this: its console closes on its
     # own after a successful conversion, which hid every review failure
     pause_on_review = '--pause-on-review-error' in sys.argv[1:]
-    global IMAGE_CONVERT, MAKE_REVIEW
+    global IMAGE_CONVERT, MAKE_REVIEW, TABLE_MODE
+    # 표를 그림으로(image) / 표로(table): --tables=, else what the window
+    # last saved (so the right-click menu follows it), else image
+    TABLE_MODE = gui_setting('tables', 'image')
+    for a in sys.argv[1:]:
+        if a.startswith('--tables='):
+            TABLE_MODE = a.split('=', 1)[1].strip().lower()
+    if TABLE_MODE not in ('image', 'table'):
+        print('--tables must be image or table')
+        return 2
     IMAGE_CONVERT = '--no-image-convert' not in sys.argv[1:]
     MAKE_REVIEW = '--no-review' not in sys.argv[1:]
     if '--nk-visible' in sys.argv[1:]:
@@ -4073,6 +4272,8 @@ def main():
               '(--flat = --kind=flat)')
         print('  --no-image-convert  이미지 자동 변환 끄기: 그림을 1비트 300dpi '
               'G4 TIFF로 바꾸지 않고 원래 형식대로 넣음 (국내 출원 컬러 그림)')
+        print('  --tables=image|table  표를 그림으로(image, 기본) 또는 실제 표로'
+              '(table) 넣음. 생략하면 창 프로그램에서 마지막으로 고른 값')
         print('  --no-review  검토 파일(.rtf/.compare.docx)을 만들지 않음')
         print('  --nk-visible  NKEditor를 숨기지 않고 화면에 띄워 실행')
         print('  --log-dir=DIR  실행 로그(NKEditor 자동화 단계 포함)를 '

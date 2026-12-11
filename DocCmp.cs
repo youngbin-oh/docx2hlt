@@ -163,6 +163,29 @@ public class DocCmp
         return (int)Prop(ts, "Count") > 0 ? Call(ts, "Item", 1) : null;
     }
 
+    // The table at `p`, or in one of the next two paragraphs when those are
+    // short label lines (【표 N】 / [표 N], up to 20 characters); else null.
+    static object SurvivingTable(object dCmp, int p, int docEnd)
+    {
+        object here = Call(dCmp, "Range", p, p);
+        if ((bool)Prop(here, "Information", 12))           // wdWithInTable
+            return Call(Prop(here, "Tables"), "Item", 1);
+        int at = p;
+        for (int k = 0; k < 3 && at < docEnd; k++)
+        {
+            object t = TableAt(dCmp, at);
+            if (t != null) return t;
+            object para = Call(Prop(Call(dCmp, "Range", at, at), "Paragraphs"), "Item", 1);
+            object pr = Prop(para, "Range");
+            string s = ParaText(pr);
+            if (s.Length > 20) return null;
+            int next = (int)Prop(pr, "End");
+            if (next <= at) return null;
+            at = next;
+        }
+        return null;
+    }
+
     static int RestoreDeletedTables(object app, object dOrig, object dCmp)
     {
         object tables = Prop(dOrig, "Tables");
@@ -210,9 +233,15 @@ public class DocCmp
                 }
                 searchFrom = p;
                 if (p >= docEnd) continue;
-                // the table survived the conversion: Word compared it already
-                if ((bool)Prop(Call(dCmp, "Range", p, p), "Information", 12))
-                    continue;                        // wdWithInTable
+                // the table survived the conversion: Word compared it already.
+                // It may stand a paragraph or two further down: a table put
+                // in as a table gets a 【표 N】 line the docx did not have.
+                object kept = SurvivingTable(dCmp, p, docEnd);
+                if (kept != null)
+                {
+                    searchFrom = (int)Prop(Prop(kept, "Range"), "End");
+                    continue;
+                }
                 SetProp(dCmp, "TrackRevisions", false);
                 SetProp(Call(dCmp, "Range", p, p), "FormattedText",
                         Prop(tRange, "FormattedText"));

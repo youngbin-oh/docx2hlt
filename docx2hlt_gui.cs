@@ -83,7 +83,7 @@ class MainForm : Form
     RadioButton rbSame, rbCustom;
     TextBox txtOut;
     Button btnBrowse, btnAdd, btnCancel, btnClear, btnOpen;
-    ComboBox cmbKind;
+    ComboBox cmbKind, cmbTables;
     CheckBox chkImg, chkReview, chkVisible, chkLog;
     ComboBox cmbOpen;
     ToolStripStatusLabel status;
@@ -153,7 +153,7 @@ class MainForm : Form
         grid.Dock = DockStyle.Fill;
         grid.AutoSize = true;
         grid.ColumnCount = 4;
-        grid.RowCount = 8;
+        grid.RowCount = 9;
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -234,6 +234,22 @@ class MainForm : Form
         cmbOpen.SelectedIndexChanged += delegate { SaveSettings(); };
         grid.Controls.Add(cmbOpen, 1, 7);
         grid.SetColumnSpan(cmbOpen, 2);
+        // --tables=image|table; saved in gui.ini, where docx2hlt.py also
+        // reads it, so the right-click menu converts tables the same way
+        grid.Controls.Add(MakeLabel("표:"), 0, 8);
+        cmbTables = new ComboBox();
+        cmbTables.DropDownStyle = ComboBoxStyle.DropDownList;
+        cmbTables.Width = 260;
+        cmbTables.Items.AddRange(new object[] {
+            "그림으로 넣기 (모양 그대로, 느림)",
+            "표로 넣기 (【표 N】 항목, 빠름)" });
+        cmbTables.SelectedIndex = 0;
+        cmbTables.SelectedIndexChanged += delegate { SaveSettings(); };
+        grid.Controls.Add(cmbTables, 1, 8);
+        var tblHint = MakeLabel("표로 넣으면 음영, 테두리 모양, 글꼴 크기는 " +
+                                "편집기 기본값이 됩니다");
+        grid.Controls.Add(tblHint, 2, 8);
+        grid.SetColumnSpan(tblHint, 2);
         opt.Controls.Add(grid);
         root.Controls.Add(opt, 0, 1);
         rbCustom.CheckedChanged += delegate { OutModeChanged(); };
@@ -618,6 +634,8 @@ class MainForm : Form
         // options are read here, on the UI thread, when the job starts
         var flags = (kind != null ? " --kind=" + kind : "") +
                     (chkImg.Checked ? "" : " --no-image-convert") +
+                    (cmbTables.SelectedIndex == 1 ? " --tables=table"
+                                                  : " --tables=image") +
                     (chkReview.Checked ? "" : " --no-review") +
                     (chkVisible.Checked ? " --nk-visible" : "") +
                     (chkLog.Checked ? " " + Q("--log-dir=" + LogDir) : "");
@@ -1019,6 +1037,8 @@ class MainForm : Form
             if (kv.TryGetValue("open_after", out v) && int.TryParse(v, out n) &&
                 n >= 0 && n < cmbOpen.Items.Count)
                 cmbOpen.SelectedIndex = n;
+            if (kv.TryGetValue("tables", out v))
+                cmbTables.SelectedIndex = v == "table" ? 1 : 0;
         }
         catch { }
         finally { loadingSettings = false; }
@@ -1039,7 +1059,9 @@ class MainForm : Form
                 "make_review=" + (chkReview.Checked ? "1" : "0"),
                 "nk_visible=" + (chkVisible.Checked ? "1" : "0"),
                 "save_log=" + (chkLog.Checked ? "1" : "0"),
-                "open_after=" + cmbOpen.SelectedIndex }, Encoding.UTF8);
+                "open_after=" + cmbOpen.SelectedIndex,
+                "tables=" + (cmbTables.SelectedIndex == 1 ? "table" : "image") },
+                Encoding.UTF8);
         }
         catch { }
     }

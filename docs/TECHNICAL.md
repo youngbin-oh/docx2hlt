@@ -151,6 +151,10 @@ folder is enough to install it on another PC.
   opens the folder.
 - 변환 후 열기 (`open_after`: 0 열지 않음, 1 .hlt in NKEditor, 2
   .compare.docx in Word, 3 both): after a successful conversion.
+- 표 (`tables`: `image` 그림으로 넣기, `table` 표로 넣기): passes
+  `--tables=...` (see "Tables and 【표 N】"). docx2hlt.py reads this key
+  from `gui.ini` when no `--tables` is given, so the right-click menu
+  follows the window's choice.
 - Every option is saved in `gui.ini` as soon as it changes and restored
   at the next start.
 - Python: `python\python.exe` in this folder when bundled, otherwise
@@ -164,8 +168,9 @@ folder is enough to install it on another PC.
   from Explorer.
 - Rebuild with:
   `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo
-   /target:winexe /codepage:65001 /out:docx2hlt_gui.exe
-   /r:System.Windows.Forms.dll /r:System.Drawing.dll docx2hlt_gui.cs`
+   /target:winexe /codepage:65001 /win32icon:docx2hlt.ico
+   /out:docx2hlt_gui.exe /r:System.Windows.Forms.dll
+   /r:System.Drawing.dll docx2hlt_gui.cs`
 
 ## Requirements
 
@@ -277,8 +282,8 @@ folder is enough to install it on another PC.
   pictures are consecutive `<p>` elements with one `<img>` each (inside
   one `<p>` they are inline pictures that run on, side by side when
   narrow: the PCT import drops `<br/>`, the domestic one starts an
-  unnumbered paragraph); a domestic 【표 N】 item holds them all in its
-  `<tables>` element. The review report lists every table that was cut
+  unnumbered paragraph). They are never put in a 【표 N】 item (see
+  "Tables and 【표 N】"). The review report lists every table that was cut
   up or scaled.
   Because rendered tables/equations are pixels, their text is NOT
   subject to KIPO charset sanitization; unsupported characters inside
@@ -376,22 +381,50 @@ not synthesized by hand:
      warning): the PCT form has no such items - an import shows no heading,
      folds the text into the item before and drops non-patent-literature
      text entirely (`PCT_NO_ITEM`).
-   - **【수학식 N】 / 【표 N】 / 【화학식 N】 (domestic specs)**: a line
-     holding only the label, followed by a paragraph holding only a
-     picture (a rendered OMML equation, a rendered table, an image), or
-     the label and the picture in one paragraph, becomes
-     `<p num><maths|tables|chemistry num="N"><img/></...></p>` (CAFCommon.xsd;
-     `<maths>` and `<chemistry>` take one image, `<tables>` several). The
-     label paragraph itself is not written - the element is the item.
-     Checked in NKEditor's RTF export (2026-11-16): 【수학식 3】, 【표 1】
-     and 【화학식 1】 come back as items with their pictures. When the
+   - **【수학식 N】 / 【화학식 N】 (domestic specs)**: a line
+     holding only the label, followed by a paragraph holding only one
+     picture (a rendered OMML equation, an image), or the label and the
+     picture in one paragraph, becomes
+     `<p num><maths|chemistry num="N"><img/></...></p>` (CAFCommon.xsd).
+     The label paragraph itself is not written - the element is the item.
+     Checked in NKEditor's RTF export (2026-11-16): 【수학식 3】 and
+     【화학식 1】 come back as items with their pictures. When the
      next paragraph is text (an equation typed as plain text), mixes text
-     and pictures, has more than one picture for 수학식/화학식, or is a
-     heading, the label stays a plain `[수학식 N]` line with a warning:
-     the item's content must be a picture or table (S-009). 【반응식 N】
-     is not an item and stays `[ ]` without a warning.
-   - In 국문/영문 PCT documents (and in claims) these labels stay plain
-     `[수학식 N]` text and the equation/table is an inline `<img>` inside
+     and pictures, has more than one picture, or is a heading, the label
+     stays a plain `[수학식 N]` line with a warning: the item's content
+     must be a picture or table (S-009). 【반응식 N】 is not an item and
+     stays `[ ]` without a warning.
+   - **Tables and 【표 N】** (`TABLE_MODE`, `--tables=image|table`, the
+     window's 표 setting): a 【표 N】 item must hold a real table -
+     제출파일 변환 fails when it holds a picture (user report 2026-12-12;
+     the earlier `<tables num><img/></tables>` form only passed NKEditor's
+     import and RTF export).
+     `image` (default): every table is a picture paragraph (see "Tables,
+     page by page") and every 【표 N】 / 【Table N】 label line becomes a
+     plain `[표 N]` line; the review report counts them.
+     `table` (spec, 국문/영문 PCT): no table is rendered (EqRender runs
+     for equations only, or not at all) and every top-level body table
+     becomes `<p num><tables num="N"><table><tgroup ...>` - the OASIS
+     exchange table that the 의견서 path already writes (`oasis_table`;
+     the KIPO schema puts `<tgroup>` in the OASIS namespace, the PCT DTD
+     has no namespace). Column widths are the docx grid in 1/1800 inch,
+     shrunk to 165 mm; horizontal merges are `namest`/`nameend`, vertical
+     ones `morerows`; cell paragraphs are joined with `<br/>`; equations
+     and pictures in a cell are `<img>`. The number is the 【표 N】 label
+     right before the table - up to `TBL_CAPTION_MAX` (2) caption lines
+     between them stay in front of the item - else the next number no
+     label in the document uses (reported). A 【표 N】 with no table after
+     it becomes `[표 N]`. A table in the claims, title or drawings, where
+     no item can stand, is written as its cell paragraphs (warning).
+     Checked in NKEditor's RTF export (2026-12-12): every table comes
+     back as an RTF table under its 【표 N】 item, merged cells included.
+     What the editor's table does not keep: cell shading, missing or
+     partial borders (every cell gets a thin border), heading-row
+     repetition and the docx font size (cells come out 10 pt).
+     The compare doc shows the added 【표 N】 lines as insertions; DocCmp
+     takes a table one or two short lines below its anchor as surviving.
+   - In 국문/영문 PCT documents (and in claims) 【수학식 N】 labels stay
+     plain `[수학식 N]` text and the equation is an inline `<img>` inside
      the body `<p>`: the earlier inference that ePCT's PDF breaks lines
      at such items is not verified, so PCT keeps the old form.
      Mid-paragraph `【…】` are rewritten to `[…]` everywhere
