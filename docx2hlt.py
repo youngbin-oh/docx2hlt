@@ -4046,37 +4046,44 @@ def convert_one(src, dst, kind=None):
                     pass
             return
         # human-review trail: conversion warnings + every unsupported char
-        # and what it became — as a Word table (easy to scan) plus a plain
-        # text mirror for scripts.
+        # and what it became, as a Word table. A plain .charset.txt is
+        # written only when the .docx cannot be (nothing reads it: it used
+        # to be a second copy of the same report, user request 2026-12-12);
+        # one left by an older version is removed.
         stem = os.path.splitext(dst)[0]
-        rep = stem + '.charset.txt'
-        with open(rep, 'w', encoding='utf-8') as f:
-            for w in WARNINGS:
-                f.write('!! %s\n' % w)
-            if WARNINGS:
-                f.write('\n')
-            for ln in TBL_NOTES:
-                f.write('%s\n' % ln)
-            if TBL_NOTES:
-                f.write('\n')
-            for k, ln in enumerate(img_lines):
-                f.write('%s%s\n' % ('   ' if k else '', ln))
-            if img_lines:
-                f.write('\n')
-            f.write('chars not representable in KIPO editor — substituted or '
-                    'dropped during conversion\n\n')
-            for orig, repl, ctx in CHAR_REPORT:
-                f.write('U+%04X %r -> %r   …%s\n' %
-                        (ord(orig), orig, repl or '(삭제)', ctx))
+        rep = stem + '.charset.docx'
         try:
-            write_charset_docx(stem + '.charset.docx', WARNINGS, CHAR_REPORT,
-                               img_lines, TBL_NOTES)
+            write_charset_docx(rep, WARNINGS, CHAR_REPORT, img_lines,
+                               TBL_NOTES)
+            try:
+                os.remove(stem + '.charset.txt')
+            except OSError:
+                pass
         except Exception as e:
-            print('review: charset docx write failed (%r)' % e,
-                  file=sys.stderr)
+            print('review: charset docx write failed (%r) - .charset.txt로 '
+                  '대신 씀' % e, file=sys.stderr)
+            rep = stem + '.charset.txt'
+            with open(rep, 'w', encoding='utf-8') as f:
+                for w in WARNINGS:
+                    f.write('!! %s\n' % w)
+                if WARNINGS:
+                    f.write('\n')
+                for ln in TBL_NOTES:
+                    f.write('%s\n' % ln)
+                if TBL_NOTES:
+                    f.write('\n')
+                for k, ln in enumerate(img_lines):
+                    f.write('%s%s\n' % ('   ' if k else '', ln))
+                if img_lines:
+                    f.write('\n')
+                f.write('chars not representable in KIPO editor — '
+                        'substituted or dropped during conversion\n\n')
+                for orig, repl, ctx in CHAR_REPORT:
+                    f.write('U+%04X %r -> %r   …%s\n' %
+                            (ord(orig), orig, repl or '(삭제)', ctx))
         subs = sum(1 for _o, r, _c in CHAR_REPORT if r)
         drops = len(CHAR_REPORT) - subs
-        print('review: %d warnings, %d substituted, %d dropped — %s(.docx)'
+        print('review: %d warnings, %d substituted, %d dropped — %s'
               % (len(WARNINGS), subs, drops, rep), file=sys.stderr)
 
     write_report()

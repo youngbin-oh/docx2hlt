@@ -448,7 +448,7 @@ not synthesized by hand:
      black, a lower cutoff when downscaling keeps 1px lines); photos and
      gradients (mid-gray spread over many levels) are Floyd-Steinberg
      dithered. Each
-     rebuilt image is listed in `.charset.txt/.docx` (source format,
+     rebuilt image is listed in `.charset.docx` (source format,
      mode, compression, dpi, size -> new size). NKEditor itself stores
      the images uncompressed inside the .hlt body (the body as a whole
      is deflated), so a G4 tag is not visible in the .hlt.
@@ -683,8 +683,11 @@ survive a CP949-encoded `.hlt`.
   `°`→`˚`, `µ`→`μ`, circled numerals →`(N)`, zero-width chars dropped,
   …). Unmappable chars are dropped rather than silently becoming `?`.
 - Whenever a substitution/drop happens, a review file
-  `<name>.charset.txt` **and `<name>.charset.docx`** (a Word table:
-  코드포인트 | 원본 | 치환 | 문맥) is written next to the output.
+  `<name>.charset.docx` (a Word table: 코드포인트 | 원본 | 치환 | 문맥)
+  is written next to the output. A plain-text `<name>.charset.txt` is
+  written only when the .docx cannot be; it used to be written every
+  time as a second copy of the same report, and one left by an older
+  version is removed.
   Conversion warnings (e.g. equation-render failure) appear at the top.
   Stale reports from earlier runs are removed when a conversion is
   clean.
