@@ -54,7 +54,10 @@ public class DocCmp
     // Word's compare leaves the table's replacement image as an untracked run
     // (only its paragraph mark is a revision), so Reject All would keep it.
     // Re-insert each image of the picture-only paragraphs right after `pos`
-    // with tracking on and drop the untracked original.
+    // with tracking on and drop the untracked original. A long table is
+    // several pictures (cut between rows), each in a paragraph of its own:
+    // every picture-only paragraph in a row is taken, up to the first
+    // paragraph with text.
     static void MarkImagesInserted(object dCmp, int pos)
     {
         int docEnd = (int)Prop(Prop(dCmp, "Content"), "End");
@@ -62,13 +65,16 @@ public class DocCmp
                             "Paragraphs");
         if ((int)Prop(paras, "Count") == 0) return;
         object para = Call(paras, "Item", 1);
-        for (int k = 0; k < 3 && para != null; k++)
+        bool seen = false;          // a picture paragraph was handled
+        int blanks = 0;             // empty paragraphs before the first one
+        for (int k = 0; k < 60 && para != null; k++)
         {
             object pr = Prop(para, "Range");
             object shapes = Prop(pr, "InlineShapes");
             int ns = (int)Prop(shapes, "Count");
             string txt = ParaText(pr).Replace("/", "").Replace("\u0001", "");
-            if (ns > 0 && txt.Length > 0) break;      // body text: stop
+            if (txt.Length > 0) break;                // text: past the table
+            if (ns == 0 && (seen || ++blanks >= 3)) break;
             for (int s = ns; s >= 1; s--)
             {
                 object sr = Prop(Call(shapes, "Item", s), "Range");
@@ -81,7 +87,7 @@ public class DocCmp
                 int len = b - a;
                 Call(Call(dCmp, "Range", a + len, b + len), "Delete");
             }
-            if (ns > 0) break;
+            if (ns > 0) seen = true;
             try { para = Call(para, "Next"); } catch { para = null; }
         }
         SetProp(dCmp, "TrackRevisions", false);
@@ -112,15 +118,28 @@ public class DocCmp
         return (bool)Call(find, "Execute") ? rng : null;
     }
 
-    // End of the compare-doc paragraph holding `anchor`, or -1. Falls back
+    // End of the compare-doc paragraph holding `anchor`, or -1. A paragraph
+    // that is the anchor and nothing else is taken before one that merely
+    // contains it: the anchor is mostly a caption ("Table 3"), and a
+    // sentence mentioning the table ("... given by Table 3.") comes first -
+    // the table used to be put back after that sentence. Falls back
     // to the bracket-free text when only the brackets differ: that core must
     // then be the whole paragraph, so "표 1" in body text is not taken.
     static int FindAnchorEnd(object dCmp, int from, string anchor)
     {
-        object rng = FindFrom(dCmp, from, anchor);
-        if (rng != null)
-            return (int)Prop(Prop(Call(Prop(rng, "Paragraphs"), "Item", 1),
-                                  "Range"), "End");
+        int first = -1, at = from;
+        for (int tries = 0; tries < 200; tries++)
+        {
+            object hit = FindFrom(dCmp, at, anchor);
+            if (hit == null) break;
+            object hp = Prop(Call(Prop(hit, "Paragraphs"), "Item", 1), "Range");
+            int end = (int)Prop(hp, "End");
+            if (ParaText(hp) == anchor) return end;
+            if (first < 0) first = end;
+            at = Math.Max((int)Prop(hit, "End"), at + 1);
+        }
+        if (first >= 0) return first;
+        object rng;
         string core = NoBrackets(anchor);
         if (core.Length == 0 || core == anchor) return -1;
         for (int tries = 0; tries < 200; tries++)
@@ -133,6 +152,15 @@ public class DocCmp
             from = (int)Prop(rng, "End");
         }
         return -1;
+    }
+
+    // the table that starts at position `p` of dCmp, or null
+    static object TableAt(object dCmp, int p)
+    {
+        int docEnd = (int)Prop(Prop(dCmp, "Content"), "End");
+        if (p >= docEnd) return null;
+        object ts = Prop(Call(dCmp, "Range", p, p + 1), "Tables");
+        return (int)Prop(ts, "Count") > 0 ? Call(ts, "Item", 1) : null;
     }
 
     static int RestoreDeletedTables(object app, object dOrig, object dCmp)
@@ -199,7 +227,29 @@ public class DocCmp
                 MarkImagesInserted(dCmp, tEnd);
                 SetProp(dCmp, "TrackRevisions", true);
                 Call(tbl, "Delete");
-                searchFrom = tEnd;
+                SetProp(dCmp, "TrackRevisions", false);
+                // Word does not track the deletion of a table with merged
+                // cells - the copy is simply gone again (and the next
+                // tables' anchors were then searched from a stale position:
+                // "anchor not found"). Put it back and strike its text out
+                // instead; the empty grid stays when the change is accepted.
+                if (TableAt(dCmp, p) == null)
+                {
+                    SetProp(Call(dCmp, "Range", p, p), "FormattedText",
+                            Prop(tRange, "FormattedText"));
+                    object again = TableAt(dCmp, p);
+                    if (again != null)
+                    {
+                        SetProp(dCmp, "TrackRevisions", true);
+                        Call(Prop(again, "Range"), "Delete");
+                        SetProp(dCmp, "TrackRevisions", false);
+                        Console.WriteLine("NOTE table " + i +
+                            ": merged cells - shown with its text struck out");
+                    }
+                }
+                object now = TableAt(dCmp, p);
+                searchFrom = now != null
+                    ? (int)Prop(Prop(now, "Range"), "End") : p;
                 restored++;
             }
         }

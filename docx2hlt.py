@@ -59,6 +59,11 @@ def _on(el):
     return el is not None and el.get(W + 'val') not in ('0', 'false', 'off', 'none')
 
 
+def _on_attr(v):
+    """True for an on/off attribute value that is set (w:default="1")."""
+    return v in ('1', 'true', 'on')
+
+
 def run_props(run, base=None, styles=None):
     """Return (styleMask, sizeHalfPt, colorBGR) for a w:r run element.
     base: style-inherited (mask, sz, color) tuple to start from.
@@ -89,11 +94,20 @@ def para_props(p, styles):
     before,after (twips). Merges paragraph-style pPr then direct pPr."""
     ppr = p.find(W + 'pPr')
     st = None
+    sid = None
     if ppr is not None:
         ps = ppr.find(W + 'pStyle')
         if ps is not None:
-            st = styles.get(ps.get(W + 'val'))
+            sid = ps.get(W + 'val')
+            st = styles.get(sid)
     out = {}
+    # centered / right-aligned through the style chain (a caption style based
+    # on a centered one, or the default paragraph style): the loop below only
+    # sees the style's own pPr. Inherited left/justify stays unset, as before.
+    inh = styles.get('\x00pjc', ({}, None))[0].get(
+        sid or styles.get('\x00pdef', (None, None))[0])
+    if inh in ('center', 'right', 'end'):
+        out['jc'] = PALIGN_CENTER if inh == 'center' else PALIGN_RIGHT
     for src in ((st[1] if st else None), ppr):
         if src is None:
             continue
@@ -231,6 +245,24 @@ def load_styles(zf):
 
     for sid, (_, _, ppr) in raw.items():
         out[sid] = (resolved(sid), ppr)
+
+    # paragraph alignment through the basedOn chain (see para_props), and the
+    # default paragraph style a paragraph without w:pStyle takes
+    def chain_jc(sid, seen=()):
+        while sid and sid not in seen and sid in raw:
+            seen += (sid,)
+            ppr = raw[sid][2]
+            jc = ppr.find(W + 'jc') if ppr is not None else None
+            if jc is not None and jc.get(W + 'val'):
+                return jc.get(W + 'val')
+            sid = raw[sid][1]
+        return None
+    # (value, None) like every other entry: load_numbering unpacks pairs
+    out['\x00pjc'] = ({sid: chain_jc(sid) for sid in raw}, None)
+    for st in root.findall(W + 'style'):
+        if st.get(W + 'type') == 'paragraph' and _on_attr(st.get(W + 'default')):
+            out['\x00pdef'] = (st.get(W + 'styleId'), None)
+            break
     # docDefaults: the document-wide run-property base (default font size etc.)
     dd = root.find(W + 'docDefaults')
     if dd is not None:
@@ -543,6 +575,35 @@ def list_label(p, styles):
     return label + ('' if lvl['suff'] == 'nothing' else ' ')
 
 
+def _display_math_jc(p, styles):
+    """Alignment (TE flag) of a paragraph that holds nothing but display
+    equations (m:oMathPara): Word places those by the equation's own
+    justification - m:oMathParaPr/m:jc, else the document default
+    (settings.xml m:defJc), else centered - whatever the paragraph's w:jc
+    says. None for any other paragraph."""
+    maths = [ch for ch in p if ch.tag == M + 'oMathPara']
+    if not maths:
+        return None
+    for ch in p:
+        if ch.tag in SKIP_SUBTREES or ch.tag in (
+                M + 'oMathPara', W + 'bookmarkStart', W + 'bookmarkEnd',
+                W + 'proofErr'):
+            continue
+        if ch.tag == W + 'r' and not any(
+                t.tag in (W + 'drawing', W + 'pict', W + 'object') or
+                (t.tag == W + 't' and (t.text or '').strip()) for t in ch):
+            continue
+        return None             # text, pictures or inline math beside it
+    jc = None
+    pr = maths[0].find(M + 'oMathParaPr')
+    j = pr.find(M + 'jc') if pr is not None else None
+    if j is not None:
+        jc = j.get(M + 'val')
+    if not jc:
+        jc = styles.get('\x00mjc', (None, None))[0]
+    return {'left': PALIGN_LEFT, 'right': PALIGN_RIGHT}.get(jc, PALIGN_CENTER)
+
+
 def para_runs(p, styles, rels, media, eqs=None):
     """Extract (runs, images, paraProps) from a w:p paragraph element.
     runs: [(text, mask, sizeHalfPt, colorBGR)];
@@ -558,6 +619,10 @@ def para_runs(p, styles, rels, media, eqs=None):
     skipped, and a text box's content is read once (Choice, not Fallback)."""
     base = para_style_fmt(p, styles)
     pp = para_props(p, styles)
+    mjc = _display_math_jc(p, styles)
+    if mjc is not None:
+        pp = dict(pp or {})
+        pp['jc'] = mjc
     runs = []
     images = []
     nchar = [0]
@@ -690,6 +755,22 @@ def para_runs(p, styles, rels, media, eqs=None):
     return runs, images, pp
 
 
+# NKEditor's body paragraph: first line indented 800 twips in a 165 mm column
+BODY_INDENT_MM = 800 / 1440.0 * 25.4
+
+
+def _table_centered(tbl, w_mm):
+    """Should the picture of this w:tbl sit centered? Yes when the table is
+    centered in the docx (w:tblPr/w:jc), and also when it is too wide to
+    stand beside the body paragraph's first-line indent: such a table spans
+    the text column in Word, which an indented picture would not."""
+    tpr = tbl.find(W + 'tblPr')
+    jc = tpr.find(W + 'jc') if tpr is not None else None
+    if jc is not None and jc.get(W + 'val') == 'center':
+        return True
+    return w_mm > PAGE_MM[0] - BODY_INDENT_MM
+
+
 def iter_paragraphs(parent, styles, rels, media, eqs=None,
                     tbls=None, tstate=None, depth=0):
     """Yield (run-list, image-list, paraProps) from body.
@@ -698,7 +779,10 @@ def iter_paragraphs(parent, styles, rels, media, eqs=None,
     EqRender TIFF (spliced under a '@tbl<N>' pseudo target, like '@eq'),
     preserving the table's visual grid; when no rendered image exists for
     that ordinal — or the table is nested inside a cell — the old
-    flatten-to-cell-paragraphs behaviour applies."""
+    flatten-to-cell-paragraphs behaviour applies. A table too long for
+    one picture arrives as several (tbls[N] is a list, top to bottom):
+    '@tbl<N>', '@tbl<N>.2', ... in that one paragraph. The paragraph is
+    centered when the table is (see _table_centered)."""
     for child in parent:
         if child.tag == W + 'p':
             yield para_runs(child, styles, rels, media, eqs)
@@ -716,16 +800,27 @@ def iter_paragraphs(parent, styles, rels, media, eqs=None,
                 tstate[0] += 1
                 hit = tbls.get(tstate[0])
             if hit:
-                tif, w_mm, h_mm = hit
-                key = '@tbl%d' % tstate[0]
-                media[key] = tif
-                yield ([], [(key, int(round(w_mm * 36000)),
-                             int(round(h_mm * 36000)), 0)], {})
+                imgs = []
+                for k, (tif, w_mm, h_mm) in enumerate(hit):
+                    key = ('@tbl%d' % tstate[0] if k == 0 else
+                           '@tbl%d.%d' % (tstate[0], k + 1))
+                    media[key] = tif
+                    imgs.append((key, int(round(w_mm * 36000)),
+                                 int(round(h_mm * 36000)), 0))
+                yield ([], imgs, ({'jc': PALIGN_CENTER}
+                                  if _table_centered(child, hit[0][1])
+                                  else {}))
                 continue
             for tr in child.findall(W + 'tr'):
                 for tc in tr.findall(W + 'tc'):
-                    yield from iter_paragraphs(tc, styles, rels, media, eqs,
-                                               tbls, tstate, depth + 1)
+                    for item in iter_paragraphs(tc, styles, rels, media, eqs,
+                                                tbls, tstate, depth + 1):
+                        # a cell paragraph of a table that became a list of
+                        # paragraphs: marked, so that the structured build
+                        # does not center the pieces of a broken-up table
+                        if item[2]:
+                            item[2]['cell'] = True
+                        yield item
 
 
 def iter_blocks(parent, styles, rels, media, eqs=None):
@@ -936,9 +1031,10 @@ def _w_text(s):
                .replace('>', '&gt;')))
 
 
-def write_charset_docx(path, warnings, rows, notes=()):
+def write_charset_docx(path, warnings, rows, notes=(), tables=()):
     """Write the charset review report as a minimal Word document —
-    a heading, warning lines, image-conversion notes (first line bold,
+    a heading, warning lines, the long tables that were cut into several
+    pictures (`tables`), image-conversion notes (first line bold,
     the rest indented), then a table of
     코드포인트 | 원본 | 치환 | 문맥."""
     from xml.sax.saxutils import escape as _esc
@@ -958,6 +1054,9 @@ def write_charset_docx(path, warnings, rows, notes=()):
         '<w:p><w:r><w:rPr><w:b/><w:color w:val="C00000"/></w:rPr>'
         '<w:t xml:space="preserve">!! %s</w:t></w:r></w:p>' % _esc(w)
         for w in warnings)
+    warn_xml += ''.join(
+        '<w:p><w:r><w:t xml:space="preserve">%s</w:t></w:r></w:p>' % _esc(t)
+        for t in tables)
     warn_xml += ''.join(
         '<w:p>%s<w:r>%s<w:t xml:space="preserve">%s</w:t></w:r></w:p>' % (
             '<w:pPr><w:ind w:left="400"/></w:pPr>' if k else '',
@@ -1333,7 +1432,7 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
     Returns the xml path, or None if the doc isn't patent-sectioned."""
     pct = kind in ('pct', 'pct_en')
     en = kind == 'pct_en'
-    buckets = {}            # bucket -> list of (runs, images) paragraphs
+    buckets = {}            # bucket -> list of (runs, images, centered) paras
     title = []
     claims = []             # [{'num', 'paras': [(runs, images)]}]
     figures = []            # [{'num', 'imgs': [(tgt,cx,cy,pos)]}]
@@ -1347,8 +1446,12 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
     seen_emb = False        # 【발명을 실시하기 위한 구체적인 내용】 opened
     order_seen = []         # buckets in the order their headings appear
 
-    def add(bucket, runs, images):
-        buckets.setdefault(bucket, []).append((runs, images))
+    def add(bucket, runs, images, center=False):
+        buckets.setdefault(bucket, []).append((runs, images, center))
+
+    def centered(pp):
+        return bool(pp) and pp.get('jc') == PALIGN_CENTER \
+            and not pp.get('cell')
 
     def unmark(runs):
         """Rewrite stray 식별기호 【】 in body text to plain [ ] — KIPO forbids
@@ -1393,7 +1496,7 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
                     obj_pending[0][0] == 'tables' or len(images) == 1):
                 tag, num, _lab = obj_pending[0]
                 obj_pending[0] = None
-                add(cur, {'obj': tag, 'num': num}, images)
+                add(cur, {'obj': tag, 'num': num}, images, centered(pp))
                 continue
             flush_obj('다음 줄이 바로 다른 항목' if sec is not None else
                       '다음 문단이 그림이 아닌 글자 (수식 개체나 그림이어야 '
@@ -1410,7 +1513,8 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
                 continue
             if tag == 'tables' or len(images) == 1:
                 # label and picture in one paragraph
-                add(cur, {'obj': tag, 'num': mo.group(2)}, images)
+                add(cur, {'obj': tag, 'num': mo.group(2)}, images,
+                    centered(pp))
                 continue
         if pct and not en:
             mh = re.match(r'^【\s*(.+?)\s*】\s*$', text.strip())
@@ -1505,7 +1609,7 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
             if text.strip():
                 title.append(''.join(r[0] for r in unmark(runs)).strip())
         elif cur:
-            add(cur, unmark(runs), images)
+            add(cur, unmark(runs), images, centered(pp))
         elif images:
             # stray image outside any content section -> own auto figure
             figures.append({'num': str(len(figures) + 1),
@@ -1632,19 +1736,44 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
     # --- assemble ---------------------------------------------------------
     def paras_xml(bucket, counter):
         rows = []
-        for runs, images in buckets.get(bucket, []):
+
+        def p_row(body, center, key):
+            """One <p>; a centered one is noted for center_hlt_paragraphs
+            (the XML cannot say it: see there)."""
+            n = counter()
+            rows.append('<p num="%04d">%s</p>' % (n, body))
+            if center:
+                CENTER_PARAS.append(('p', n, key, body.count('<img ')))
+
+        for runs, images, center in buckets.get(bucket, []):
             if isinstance(runs, dict):
                 # 【수학식 N】-style item: the element alone in its <p>
                 inner = ''.join(img_ref(t, cx, cy) for t, cx, cy, _p in images)
                 if inner:
+                    n = counter()
                     rows.append('<p num="%04d"><%s num="%s">%s</%s></p>' % (
-                        counter(), runs['obj'], _esc(runs['num']), inner,
+                        n, runs['obj'], _esc(runs['num']), inner,
                         runs['obj']))
+                    if center:
+                        CENTER_PARAS.append(('obj', n, '',
+                                             inner.count('<img ')))
+                continue
+            if not runs and len(images) > 1 and all(
+                    i[0].startswith('@tbl') for i in images):
+                # a long table cut into several pictures: one <p> each.
+                # Inside one <p> they are inline pictures that run on - two
+                # narrow ones side by side - and neither import keeps them
+                # apart (PCT drops a <br/>, the domestic one starts an
+                # unnumbered paragraph that loses the alignment).
+                for t, cx, cy, _p in images:
+                    one = img_ref(t, cx, cy)
+                    if one:
+                        p_row(one, center, '')
                 continue
             body = runs_with_imgs(runs, images)
             if not body.strip():
                 continue
-            rows.append('<p num="%04d">%s</p>' % (counter(), body))
+            p_row(body, center, ''.join(r[0] for r in runs))
         return ''.join(rows)
 
     _ctr = [0]
@@ -2451,6 +2580,217 @@ def _is_shading_not_photo(g):
     return sum(sorted(h, reverse=True)[:8]) >= 0.8 * n
 
 
+# --- long tables -----------------------------------------------------------
+# EqRender hands a table over at 300 dpi, at most 165 mm wide but as tall as
+# it is - and in several parts when Word could not copy it in one picture.
+# KIPO takes pictures of up to 165 x 222 mm (E-218), so a taller table goes
+# in as several pictures, cut between rows. (It used to be one picture of
+# the table's first Word page only: the rest was lost.)
+#
+# TABLE_METHOD 'pages' (the Word add-in's way): EqRender has Word break the
+# table into pages of the picture's height and exports them (XPS), one
+# picture per page - cut between rows by Word itself, in the layout Word
+# shows (CopyAsPicture fits an auto-width table's columns again, leaves out
+# the table style's paragraph spacing and clips a table wider than its
+# frame). What that cannot do (a section with text columns, footnotes in the
+# table) still goes the way described above, and 'image' sends every table
+# that way. Set EQRENDER_TABLES in the environment to override.
+TABLE_METHOD = 'pages'
+TBL_MAX_PX = int(PAGE_MM[1] / 25.4 * G4_DPI)     # 222 mm at 300 dpi
+TBL_SHRINK = 1.15       # up to this much too tall: one picture, scaled down
+TBL_PAD = 6             # white rows at a cut edge (EqRender's crop padding)
+TBL_NOTES = []          # review-report lines: tables cut up or scaled
+
+
+def table_split_rows(root):
+    """{top-level table ordinal: (rows, [row, ...])} for the tables with
+    vertically merged cells: the rows (1-based) such a table can be split
+    before without cutting a merged cell in two. EqRender splits a table
+    that is too long for one picture between rows; told these
+    (tblsplit.tsv), it keeps a merged cell and its rows in one part."""
+    out = {}
+    n = [0]
+
+    def walk(parent):
+        for ch in parent:
+            if ch.tag == W + 'sdt':
+                c = ch.find(W + 'sdtContent')
+                if c is not None:
+                    walk(c)
+            elif ch.tag == W + 'tbl':
+                n[0] += 1
+                rows = ch.findall(W + 'tr')
+                safe, merged = [], False
+                for i, tr in enumerate(rows):
+                    cont = False
+                    for tc in tr.findall(W + 'tc'):
+                        vm = tc.find(W + 'tcPr/' + W + 'vMerge')
+                        if vm is not None and vm.get(W + 'val') != 'restart':
+                            cont = True
+                            break
+                    merged = merged or cont
+                    if i and not cont:
+                        safe.append(i + 1)
+                if merged:
+                    out[n[0]] = (len(rows), safe)
+    body = root.find(W + 'body')
+    if body is not None:
+        walk(body)
+    return out
+
+
+def _row_ink(g, cut=128, skip_vertical=0):
+    """Number of dark pixels in each pixel row of gray image `g`.
+    skip_vertical=N leaves out the pixels of vertical dark runs longer
+    than N px - a table's vertical borders - so that a row holding nothing
+    else counts 0 however many columns the table has there."""
+    from PIL import ImageChops
+    w, h = g.size
+    bw = g.point(lambda v: 1 if v < cut else 0)
+    if skip_vertical:
+        # opening with a vertical segment of N+1 px: erode (a pixel stays
+        # when the N below it are dark too), then dilate back down.
+        # Doubling the reach each step needs ~2*log2(N) passes; offset()
+        # wraps around, which the white padding rows make harmless.
+        run, reach = bw, 1
+        while reach <= skip_vertical:
+            d = min(reach, skip_vertical + 1 - reach)
+            run = ImageChops.darker(run, ImageChops.offset(run, 0, -d))
+            reach += d
+        reach = 1
+        while reach <= skip_vertical:
+            d = min(reach, skip_vertical + 1 - reach)
+            run = ImageChops.lighter(run, ImageChops.offset(run, 0, d))
+            reach += d
+        bw = ImageChops.subtract(bw, run)
+    data = bw.tobytes()
+    return [data.count(b'\x01', y * w, (y + 1) * w) for y in range(h)]
+
+
+def join_table_parts(paths):
+    """One gray image of a table from the part pictures EqRender wrote (it
+    splits a very long table between rows and copies each part on its own).
+    Every part is cut down to its ink rows and the parts are stacked; where
+    the upper part ends with a border line and the lower one starts with
+    one, the lower line is dropped - both are the border between the same
+    two rows."""
+    imgs = [Image.open(p).convert('L') for p in paths]
+    if len(imgs) == 1:
+        return imgs[0]
+    strips = []
+    prev_line = False
+    for g in imgs:
+        ink = _row_ink(g)
+        ys = [y for y, c in enumerate(ink) if c]
+        if not ys:
+            continue
+        top, bot = ys[0], ys[-1] + 1
+        line = 0.9 * max(ink)
+        if prev_line:
+            k = top
+            while k < bot and k - top < 24 and ink[k] >= line:
+                k += 1
+            if k - top < 24:            # a line, not a dark shaded band
+                top = k
+        prev_line = ink[bot - 1] >= line
+        strips.append(g.crop((0, top, g.size[0], bot)))
+    if not strips:
+        raise ValueError('empty table picture')
+    out = Image.new('L', (max(s.size[0] for s in strips),
+                          sum(s.size[1] for s in strips) + 2 * TBL_PAD), 255)
+    y = TBL_PAD
+    for s in strips:
+        out.paste(s, (0, y))
+        y += s.size[1]
+    return out
+
+
+def split_table_image(g, limit=None):
+    """Pictures of table image `g` (gray, 300 dpi), top to bottom, none
+    taller than `limit` px (the 222 mm page box).
+
+    Up to 15% too tall - a table that fills one Word page - `g` stays one
+    picture and is scaled down, as it always was. A longer table is cut
+    into pieces of about equal height:
+      - at a row border: a thin horizontal line with clear rows right above
+        and below it (text of a vertically merged cell running across the
+        line would show there). A full-width border is taken before one
+        that stops at a merged cell. The border goes into both pieces, so
+        each looks closed.
+      - with no such border in reach (one row taller than the page box, or
+        a table without horizontal lines): through a band of rows that hold
+        no ink but the vertical borders - between two rows or two text
+        lines.
+      - failing that too, at the height limit."""
+    limit = limit or TBL_MAX_PX
+    w, h = g.size
+    if h <= limit:
+        return [g]
+    if h <= limit * TBL_SHRINK:
+        s = limit / float(h)
+        return [g.resize((max(1, int(w * s)), limit), Image.LANCZOS)]
+    ink = _row_ink(g)
+    ys = [y for y, c in enumerate(ink) if c]
+    first, last = (ys[0], ys[-1]) if ys else (0, h - 1)
+    peak = max(ink) or 1
+    # a clear row: no ink but the vertical borders (runs over 5 mm - no
+    # glyph is that tall). Counting them out, not comparing against the
+    # emptiest row: rows have as many vertical borders as they have cells.
+    blank = [c <= 2 for c in _row_ink(g, skip_vertical=60)]
+    cands = []              # (class, end of the upper piece, start of the lower)
+    y = first
+    while y <= last:
+        if ink[y] >= 0.5 * peak:
+            e = y
+            while e <= last and ink[e] >= 0.5 * peak:
+                e += 1
+            if (e - y <= 24 and y - 2 >= first and e + 1 <= last
+                    and (blank[y - 2] or blank[y - 1])
+                    and (blank[e] or blank[e + 1])):
+                cands.append((0 if max(ink[y:e]) >= 0.9 * peak else 1, e, y))
+            y = e
+        elif blank[y]:
+            e = y
+            while e <= last and blank[e]:
+                e += 1
+            if e - y >= 3:
+                cands.append((2, (y + e) // 2, (y + e) // 2))
+            y = e
+        else:
+            y += 1
+    room = limit - 2 * TBL_PAD
+    cuts = []
+    top = 0
+    while h - top > limit - TBL_PAD:
+        n = -(-(h - top) // room)               # pieces still to make
+        ideal = top + (h - top) / float(n)
+        lo, hi = top + limit // 4, top + room
+        best = None
+        for cls, e, s in cands:
+            if lo <= e <= hi and s > top:
+                key = (cls, abs(e - ideal))
+                if best is None or key < best[0]:
+                    best = (key, e, s)
+        if best is None:
+            e = s = int(min(hi, ideal))
+        else:
+            e, s = best[1], best[2]
+        cuts.append((e, s))
+        top = s
+    pieces = []
+    top = 0
+    for e, s in cuts + [(h, h)]:
+        box = g.crop((0, top, w, e))
+        pt, pb = (TBL_PAD if top else 0), (TBL_PAD if e < h else 0)
+        if pt or pb:
+            canvas = Image.new('L', (w, box.size[1] + pt + pb), 255)
+            canvas.paste(box, (0, pt))
+            box = canvas
+        pieces.append(box)
+        top = s
+    return pieces
+
+
 def image_report_lines(report):
     """Review-report lines for one IMG_REPORT: a count line, then every
     image that had to be converted (repeats of one image listed once)."""
@@ -2561,14 +2901,14 @@ class Stage:
         return False
 
 
-def run_with_progress(cmd, limit, imgdir, n_math, n_tbl):
+def run_with_progress(cmd, limit, imgdir, n_math, n_tbl, env=None):
     """subprocess.run(cmd, capture_output, text, timeout=limit), but showing
     one live status line meanwhile: EqRender prints nothing until it ends,
     and a long spec (788 equations) looked hung for minutes. The
     counts are the eqNNNN/tblNNNN files written so far."""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True,
-                            errors='replace')
+                            errors='replace', env=env)
     t0 = time.time()
     shown = False
     while True:
@@ -2588,8 +2928,8 @@ def run_with_progress(cmd, limit, imgdir, n_math, n_tbl):
                 names = []
             ne = sum(1 for n in names if n.startswith('eq')
                      and n.endswith('.tif'))
-            nt = sum(1 for n in names if n.startswith('tbl')
-                     and n.endswith('.tif'))
+            # tblNNNN.tif only: a long table also writes tblNNNN_02.tif...
+            nt = sum(1 for n in names if re.match(r'tbl\d{4}\.tif$', n))
             parts = []
             if n_math:
                 parts.append('수식 %d/%d' % (min(ne, n_math), n_math))
@@ -2613,7 +2953,9 @@ def render_objects(src, imgdir, tables=True):
 
     Returns (eqs, tbls): eqs = {omath_ordinal: (tif, w_mm, h_mm)} keyed by
     the 1-based position in main_story_omaths() / Word's doc.OMaths,
-    tbls = {top_level_ordinal: (tif, w_mm, h_mm)}. Both empty when the
+    tbls = {top_level_ordinal: [(tif, w_mm, h_mm), ...]} - one picture per
+    table, or several, top to bottom, for a table taller than the 222 mm
+    page box (split_table_image). Both empty when the
     doc has neither equations nor tables. A missing ordinal (tracked
     deletion, render failure) degrades just that equation to linear text.
 
@@ -2633,10 +2975,18 @@ def render_objects(src, imgdir, tables=True):
     try:
         with zipfile.ZipFile(src) as zf:
             xml = zf.read('word/document.xml')
-        n_math = len(main_story_omaths(ET.fromstring(xml)))
+        root = ET.fromstring(xml)
+        n_math = len(main_story_omaths(root))
         n_tbl = (xml.count(b'<w:tbl>') + xml.count(b'<w:tbl ')) if tables else 0
         if n_math == 0 and n_tbl == 0:
             return empty
+        hints = table_split_rows(root) if n_tbl else {}
+        if hints:
+            # where EqRender may split a table too long for one picture
+            with open(os.path.join(imgdir, 'tblsplit.tsv'), 'w') as f:
+                for k in sorted(hints):
+                    f.write('%d\t%d\t%s\n' % (k, hints[k][0], ','.join(
+                        str(r) for r in hints[k][1])))
         if not os.path.exists(EQRENDER):
             if n_math:
                 WARNINGS.append('EqRender.exe 없음 — 수식이 선형 텍스트로 변환됨')
@@ -2657,8 +3007,45 @@ def render_objects(src, imgdir, tables=True):
                             float(w), float(h))
             return out
 
+        tpaged = set()          # tables EqRender had Word break into pages
+        tscale = {}             # their scale (1 = as large as in Word)
+
+        def read_tblmap():
+            """{ordinal: [part tif, ...]} from EqRender's tblmap.tsv
+            ("ordinal, part, w_mm, h_mm": a very long table comes in
+            several parts, tblNNNN.tif, tblNNNN_02.tif, ...). With two
+            more columns, "page" and the table's scale, the parts are the
+            pages Word broke the table into (EQRENDER_TABLES=pages): each
+            is a picture as it is (tpaged, tscale)."""
+            out = {}
+            tpaged.clear()
+            tscale.clear()
+            path = os.path.join(imgdir, 'tblmap.tsv')
+            if os.path.exists(path):
+                with open(path) as f:
+                    for line in f:
+                        cols = line.rstrip('\n').split('\t')
+                        if len(cols) == 3:
+                            # an EqRender.exe from before the long-table
+                            # change: "ordinal, w_mm, h_mm", one picture
+                            cols.insert(1, '1')
+                        if len(cols) < 4:
+                            continue
+                        idx, part = int(cols[0]), int(cols[1])
+                        if len(cols) > 4 and cols[4] == 'page':
+                            tpaged.add(idx)
+                            try:
+                                tscale[idx] = float(cols[5])
+                            except (IndexError, ValueError):
+                                pass
+                        out.setdefault(idx, []).append((part, os.path.join(
+                            imgdir, 'tbl%04d.tif' % idx if part == 1 else
+                            'tbl%04d_%02d.tif' % (idx, part))))
+            return {k: [p for _n, p in sorted(v)] for k, v in out.items()}
+
         last_err = ''
         eqs, tbls, e_expect, t_expect = {}, {}, None, None
+        tcut = []               # (ordinal, mm): a row Word could not draw whole
         # Word renders ~1 object per 5-10 s on a long spec (e.g. 148
         # equations + 25 tables); a flat 600 s cut it off mid-way, and every
         # retry left another hidden WINWORD behind
@@ -2668,13 +3055,19 @@ def render_objects(src, imgdir, tables=True):
             '표 %d개' % n_tbl if n_tbl else '') if s)
         print('Word로 %s를 그림으로 변환합니다 (개수가 많으면 몇 분 걸림)' % what,
               flush=True)
+        # how EqRender makes a table's pictures (TABLE_METHOD); an
+        # EQRENDER_TABLES already in the environment wins
+        env = dict(os.environ)
+        env.setdefault('EQRENDER_TABLES', TABLE_METHOD)
         for attempt in range(4):
             try:
                 r = run_with_progress([EQRENDER, src, imgdir], limit,
-                                      imgdir, n_math, n_tbl)
+                                      imgdir, n_math, n_tbl, env=env)
                 last_err = (r.stderr or r.stdout or '').strip()[-300:]
                 eqs = read_map('eqmap.tsv', 'eq')
-                tbls = read_map('tblmap.tsv', 'tbl')
+                tbls = read_tblmap()
+                tcut = re.findall(r'^TBLCUT (\d+) ([\d.]+)', r.stdout or '',
+                                  re.M)
                 # expected counts come from EqRender's summary lines (it
                 # alone knows deletion/nesting skips)
                 e_total = e_expect = t_expect = None
@@ -2719,25 +3112,94 @@ def render_objects(src, imgdir, tables=True):
                   file=sys.stderr)
         if eqs:
             print('equations: rendered %d/%d to TIFF' % (len(eqs), n_math))
-        shaded = 0
-        for k, (tif, w_mm, h_mm) in list(tbls.items()):
-            # EqRender leaves tables in gray: make them 1-bit 300dpi G4 here
-            # with cell shading as a dot screen (cut 200 = EqRender's own
-            # threshold for text on white)
+        shaded = cut_up = 0
+        for k, parts in list(tbls.items()):
+            # EqRender leaves tables in gray and as tall as they are: cut a
+            # long one into page-box pictures, then make each 1-bit 300dpi
+            # G4 here with cell shading as a dot screen (cut 200 =
+            # EqRender's own threshold for text on white)
             try:
-                g = Image.open(tif).convert('L')
-                if _has_shading(g):
-                    shaded += 1
-                to_bilevel(g, 200).save(tif, 'TIFF', compression='group4',
-                                        dpi=(G4_DPI, G4_DPI))
+                if k in tpaged:
+                    # the pages Word broke the table into: pictures as they
+                    # are (EqRender kept them inside the page box; should
+                    # one be over it, the whole table is scaled down)
+                    pieces = [Image.open(p).convert('L') for p in parts]
+                    over = max(max(pc.size[0] / (PAGE_MM[0] / 25.4 * G4_DPI + 1),
+                                   pc.size[1] / float(TBL_MAX_PX + 1))
+                               for pc in pieces)
+                    if over > 1:
+                        pieces = [pc.resize((max(1, int(pc.size[0] / over)),
+                                             max(1, int(pc.size[1] / over))),
+                                            Image.LANCZOS) for pc in pieces]
+                        tscale[k] = tscale.get(k, 1.0) / over
+                    if any(_has_shading(pc) for pc in pieces):
+                        shaded += 1
+                    tall = None
+                else:
+                    g = join_table_parts(parts)
+                    if _has_shading(g):
+                        shaded += 1
+                    tall = g.size[1] / float(G4_DPI) * 25.4
+                    pieces = split_table_image(g)
+                pics = []
+                for n, pc in enumerate(pieces):
+                    tif = os.path.join(imgdir, 'tblpic%04d_%02d.tif'
+                                       % (k, n + 1))
+                    to_bilevel(pc, 200).save(tif, 'TIFF', compression='group4',
+                                             dpi=(G4_DPI, G4_DPI))
+                    pics.append((tif, pc.size[0] / float(G4_DPI) * 25.4,
+                                 pc.size[1] / float(G4_DPI) * 25.4))
+                tbls[k] = pics
+                if tall is None:
+                    s = tscale.get(k, 1.0)
+                    if len(pics) > 1:
+                        cut_up += 1
+                        TBL_NOTES.append(
+                            '표(문서의 %d번째): 한 장(%dmm)보다 길어 그림 %d장으로 '
+                            '나누어 넣음 (%s)' % (k, PAGE_MM[1], len(pics), ', '.join(
+                                '%dmm' % round(p[2]) for p in pics)))
+                    elif s < 0.995:
+                        # one picture, drawn smaller: for its height (the
+                        # 15% rule) or for its width, whichever asked for
+                        # the smaller scale
+                        w0, h0 = pics[0][1] / s, pics[0][2] / s
+                        if PAGE_MM[1] / h0 < PAGE_MM[0] / w0 - 0.005:
+                            TBL_NOTES.append(
+                                '표(문서의 %d번째): 세로 %dmm라 한 장(%dmm)에 맞게 '
+                                '%d%%로 줄여 넣음' % (k, round(h0), PAGE_MM[1],
+                                                  round(100 * s)))
+                        elif s < 0.97:
+                            TBL_NOTES.append(
+                                '표(문서의 %d번째): 가로 %dmm라 %d%%로 줄여 넣음'
+                                % (k, round(w0), round(100 * s)))
+                elif len(pics) > 1:
+                    cut_up += 1
+                    TBL_NOTES.append(
+                        '표(문서의 %d번째): 세로 %dmm라 그림 %d장으로 나누어 넣음 '
+                        '(%s)' % (k, round(tall), len(pics), ', '.join(
+                            '%dmm' % round(p[2]) for p in pics)))
+                elif tall > PAGE_MM[1] + 0.5:
+                    TBL_NOTES.append(
+                        '표(문서의 %d번째): 세로 %dmm라 한 장(%dmm)에 맞게 %d%%로 '
+                        '줄여 넣음' % (k, round(tall), PAGE_MM[1],
+                                    round(100 * PAGE_MM[1] / tall)))
             except Exception as e:
                 WARNINGS.append('표 %d 흑백 변환 실패 (%s) - 표가 텍스트 '
                                 '나열로 변환됨' % (k, type(e).__name__))
                 del tbls[k]
+        for k, mm in tcut:
+            if int(k) in tbls:
+                WARNINGS.append(
+                    '표(문서의 %s번째): 한 행의 세로가 Word가 한 번에 그릴 수 있는 '
+                    '한도(약 %dmm)를 넘음 - 그 행의 뒷부분이 빠졌을 수 있으니 원본과 '
+                    '대조 필요' % (k, round(float(mm))))
         if tbls:
-            print('tables: rendered %d to TIFF%s' % (
+            print('tables: rendered %d to TIFF%s%s' % (
                 len(tbls), ' (음영 있는 표 %d개는 점무늬로)' % shaded
-                if shaded else ''))
+                if shaded else '',
+                ' (긴 표 %d개는 여러 장으로 나눔)' % cut_up if cut_up else ''))
+            for note in TBL_NOTES:
+                print('  ' + note)
         if n_math and (e_expect is None or len(eqs) < e_expect):
             WARNINGS.append('수식 렌더링 실패(%s) — %d개 수식이 선형 텍스트로 '
                             '변환됨. Word의 대화상자/팝업을 모두 닫고 다시 '
@@ -2765,6 +3227,14 @@ def parse_docx(path, imgdir, eqs=None, tbls=None, blocks=False):
     tstate = [0]                          # top-level w:tbl ordinal counter
     with zipfile.ZipFile(path) as zf:
         styles = load_styles(zf)
+        try:
+            # where display equations stand unless one says otherwise
+            dj = ET.fromstring(zf.read('word/settings.xml')).find(
+                './/' + M + 'mathPr/' + M + 'defJc')
+            if dj is not None and dj.get(M + 'val'):
+                styles['\x00mjc'] = (dj.get(M + 'val'), None)
+        except (KeyError, ET.ParseError):
+            pass
         rels = load_rels(zf)
         NUMBERING.clear()
         NUMBERING.update(load_numbering(zf, styles))
@@ -2914,6 +3384,7 @@ def convert_structured(src, dst, paras, imgfiles, kind='spec'):
     scratch = tempfile.mkdtemp(prefix='d2h_xml')
     TEMP_DIRS.append(scratch)
     del SCRIPT_FIXED[:]
+    del CENTER_PARAS[:]
     if kind == 'opinion':
         xmlpath = build_opinion_xml(src, paras, scratch, imgfiles,
                                     xml_name=stem + '.xml')
@@ -2945,6 +3416,21 @@ def convert_structured(src, dst, paras, imgfiles, kind='spec'):
         shutil.move(saved, dst)   # move — don't litter the dialog's folder
     if kind in PCT_KIND_TARGET:
         set_pct_intl_kind(dst, kind)
+    if CENTER_PARAS:
+        # the XML could not say "centered" (see center_hlt_paragraphs)
+        total = len(CENTER_PARAS)
+        try:
+            done, missed = center_hlt_paragraphs(dst, CENTER_PARAS)
+            print('center: 가운데 정렬 문단 %d개를 .hlt에 반영' % done)
+            if missed:
+                WARNINGS.append(
+                    '가운데 정렬 문단 %d개 중 %d개는 .hlt에서 해당 문단을 확인하지 '
+                    '못해 양쪽 정렬로 남음' % (total, missed))
+        except Exception as e:
+            WARNINGS.append(
+                '가운데 정렬을 .hlt에 반영하지 못함 (%s) - 가운데 정렬이던 문단 '
+                '%d개가 양쪽 정렬로 들어감'
+                % (e if isinstance(e, ValueError) else repr(e), total))
     print('structured hlt ->', dst)
     return True
 
@@ -3008,17 +3494,8 @@ def compress_hlt(path):
                 or data[HLT_COMPRESS_OFFSET] != 0):
             return
         body = data[HLT_BODY_OFFSET:]
-        # NKEditor's layout: raw deflate with a 4 KB window (its own files
-        # inflate with wbits 12, nothing smaller) + gzip-style trailer
-        # (CRC32, uncompressed length; both u32 LE). A 32 KB-window stream
-        # makes NKEditor silently load only the first part of the document.
-        c = zlib.compressobj(9, zlib.DEFLATED, -12)
-        packed = (c.compress(body) + c.flush() +
-                  struct.pack('<II', zlib.crc32(body) & 0xFFFFFFFF,
-                              len(body) & 0xFFFFFFFF))
-        o = zlib.decompressobj(-15)
-        if (o.decompress(packed) != body or o.unused_data !=
-                packed[-8:]):
+        packed = _deflate_hlt_body(body)
+        if packed is None:
             WARNINGS.append('.hlt 압축 확인 실패 - 압축하지 않은 채로 둠')
             return
         head = bytearray(data[:HLT_BODY_OFFSET])
@@ -3031,6 +3508,213 @@ def compress_hlt(path):
               % (len(data) / 1e6, (HLT_BODY_OFFSET + len(packed)) / 1e6))
     except Exception as e:
         WARNINGS.append('.hlt 압축 실패 (%r) - 압축하지 않은 채로 둠' % e)
+
+
+# --- centered paragraphs ---------------------------------------------------
+# A paragraph that is centered in the docx - a table caption, a display
+# equation, a table picture - came out as an indented, justified body
+# paragraph: neither XML carries the alignment through NKEditor's import.
+# The domestic reader does take <p align="center"> (verified 2026-12-11),
+# but not for the picture of a 【표 N】 / 【수학식 N】 item, and the
+# application-body (PCT) reader writes every body <p> with one fixed
+# justified paragraph format, whatever its attributes. The editor itself
+# keeps centered paragraphs in every form - the 【DESCRIPTION】 /
+# 【발명의 설명】 title lines are centered - so the saved .hlt is corrected
+# instead: each line of such a paragraph gets the paragraph format of those
+# title lines (centered, no first-line indent, same line spacing).
+#
+# The .hlt body (from 0x108, deflated when byte 0x17 is 1) is the editor's
+# text followed by its format tables:
+#   0x2c    element records, 67 bytes each: name[51], u32 name length,
+#           u32 index (1, 2, ...), two pointers; one more record ends them
+#   text    the lines, each closed by CR LF. 0x15 before it ends a paragraph
+#           (a paragraph the editor wrapped is several lines), a line of
+#           0x0c alone is a page break, '_' stands for a picture
+#   '~`!@#$%^&*()-+|=-TeCfMt' CR LF
+#   ...     fonts, pictures
+#   0xbf    then 12 bytes per line: u32 paragraph format, 8 more bytes
+#   0xbf    u32 count, then 72 bytes per paragraph format: i32 left, right
+#           and first-line indent (twips), u32 flags (bit 0 center, bit 1
+#           right), ...
+#   ...     tabs, styles
+#   0xbf    then 8 bytes per line: u32 paragraph number (the <p num>;
+#           repeated on every wrapped line), u32 element index (title lines)
+# Only the 4-byte paragraph format of the lines concerned is rewritten, in
+# place: nothing moves. A body that is not laid out exactly like this is
+# left untouched and reported; so is a paragraph whose text is not the one
+# the XML had under that number.
+CENTER_PARAS = []       # ('p' | 'obj', <p num>, text, pictures) per build
+HLT_FMT_MARK = b'~`!@#$%^&*()-+|=-TeCfMt\r\n'
+
+
+def _hlt_layout(body):
+    """-> (lines, line_tbl, fmt_count, fmt_tbl, num_tbl) of an .hlt body:
+    its text lines and the offsets of the three tables described above.
+    ValueError when the body is not laid out that way."""
+    mark = body.find(HLT_FMT_MARK)
+    if mark < 0:
+        raise ValueError('서식 구분 표지 없음')
+    off, elems, first = 0x2c, 0, b''
+    while off + 67 <= mark:
+        name = body[off:off + 51].split(b'\0', 1)[0]
+        ln, idx = struct.unpack_from('<II', body, off + 51)
+        if not name or ln != len(name) or idx != elems + 1:
+            break
+        first = first or name
+        elems += 1
+        off += 67
+    start = off + 67
+    raw = body[start:mark]
+    if not elems or start >= mark or not raw.endswith(b'\r\n'):
+        raise ValueError('요소 기록을 읽지 못함')
+    lines = raw[:-2].split(b'\r\n')
+    if lines[0].rstrip(b'\x15') != first:
+        raise ValueError('본문 첫 줄이 첫 요소 제목이 아님')
+    n, end = len(lines), len(body)
+    found = []
+    q = body.find(b'\xbf', mark + len(HLT_FMT_MARK))
+    while q >= 0:
+        t = q + 1 + 12 * n
+        if t + 5 <= end and body[t] == 0xbf:
+            cnt = struct.unpack_from('<I', body, t + 1)[0]
+            u = t + 5 + 72 * cnt
+            if (1 <= cnt <= 4096 and u < end and body[u] == 0xbf and
+                    max(struct.unpack_from('<%dI' % (3 * n), body,
+                                           q + 1)[0::3]) < cnt):
+                found.append((q + 1, cnt, t + 5))
+        q = body.find(b'\xbf', q + 1)
+    if len(found) != 1:
+        raise ValueError('줄별 문단 서식 표를 %d개 찾음' % len(found))
+    line_tbl, cnt, fmt_tbl = found[0]
+    nums = []
+    q = body.find(b'\xbf', fmt_tbl + 72 * cnt)
+    while q >= 0:
+        t = q + 1 + 8 * n
+        if t < end and body[t] == 0xbf:
+            heads = [h for h in struct.unpack_from(
+                '<%dI' % (2 * n), body, q + 1)[1::2] if h]
+            if heads == list(range(1, elems + 1)):
+                nums.append(q + 1)
+        q = body.find(b'\xbf', q + 1)
+    if len(nums) != 1:
+        raise ValueError('줄별 문단 번호 표를 %d개 찾음' % len(nums))
+    return lines, line_tbl, cnt, fmt_tbl, nums[0]
+
+
+def _deflate_hlt_body(body):
+    """`body` the way NKEditor stores a compressed one, or None when the
+    stream does not inflate back to it. NKEditor's layout: raw deflate with
+    a 4 KB window (its own files inflate with wbits 12, nothing smaller) +
+    gzip-style trailer (CRC32, uncompressed length; both u32 LE). A 32
+    KB-window stream makes NKEditor silently load only the first part of
+    the document."""
+    c = zlib.compressobj(9, zlib.DEFLATED, -12)
+    packed = (c.compress(body) + c.flush() +
+              struct.pack('<II', zlib.crc32(body) & 0xFFFFFFFF,
+                          len(body) & 0xFFFFFFFF))
+    o = zlib.decompressobj(-15)
+    if o.decompress(packed) != body or o.unused_data != packed[-8:]:
+        return None
+    return packed
+
+
+def center_hlt_paragraphs(path, targets):
+    """Center the paragraphs `targets` (CENTER_PARAS) in the saved .hlt.
+    Returns (centered, not found); raises ValueError when the file is not
+    laid out as expected - it is then untouched."""
+    data = open(path, 'rb').read()
+    if not data.startswith(b'HAN Lite Document') or \
+            len(data) <= HLT_BODY_OFFSET:
+        raise ValueError('.hlt 머리가 아님')
+    packed = data[HLT_COMPRESS_OFFSET] == 1
+    body = data[HLT_BODY_OFFSET:]
+    if packed:
+        body = zlib.decompressobj(-15).decompress(body)
+    lines, line_tbl, cnt, fmt_tbl, num_tbl = _hlt_layout(body)
+    n = len(lines)
+    fmts = [body[fmt_tbl + 72 * i:fmt_tbl + 72 * i + 72] for i in range(cnt)]
+
+    def centered_like(i):
+        """The centered, unindented format that is fmts[i] otherwise."""
+        for k, f in enumerate(fmts):
+            left, right, first, flags = struct.unpack_from('<iiiI', f)
+            if (left, right, first) == (0, 0, 0) and flags & 3 == 1 \
+                    and f[16:] == fmts[i][16:]:
+                return k
+        return None
+
+    # paragraphs: (first line, last line, number, element index, text)
+    paras, i = [], 0
+    while i < n:
+        j = i
+        while j < n - 1 and lines[j] != b'\x0c' \
+                and not lines[j].endswith(b'\x15'):
+            j += 1
+        num, head = struct.unpack_from('<II', body, num_tbl + 8 * i)
+        text = b''.join(lines[i:j + 1]).rstrip(b'\x15') \
+            .decode('cp949', 'replace')
+        paras.append((i, j, num, head, text))
+        i = j + 1
+
+    def key(s):
+        return ''.join(ch for ch in s if ch.isalnum())[:24]
+
+    def bare(s):
+        return ''.join(ch for ch in s if ch != '_' and not ch.isspace())
+
+    def is_pics(text, count):
+        return text.replace(' ', '') == '_' * count
+
+    def same_para(got, text, pics):
+        """Is .hlt paragraph `got` the <p> that held `text` and `pics`
+        pictures? By its first letters and digits; a paragraph without any
+        (a display equation followed by a comma) by everything it has."""
+        if key(text):
+            return key(got) == key(text)
+        return (bare(got) == bare(text)
+                and got.count('_') == pics + text.count('_'))
+
+    out = bytearray(body)
+    done = missed = 0
+    for kind, num, text, pics in targets:
+        hit = [k for k, p in enumerate(paras)
+               if p[2] == num and p[4] != '\x0c'
+               and bool(p[3]) == (kind == 'obj')]
+        todo = []
+        if len(hit) == 1 and kind == 'p':
+            if same_para(paras[hit[0]][4], text, pics):
+                todo = hit
+        elif len(hit) == 1:
+            # 【표 N】 / 【수학식 N】: the pictures are the unnumbered
+            # paragraphs right under the title line
+            nxt = paras[hit[0] + 1:hit[0] + 1 + pics]
+            if len(nxt) == pics and all(
+                    not p[2] and not p[3] and is_pics(p[4], 1) for p in nxt):
+                todo = list(range(hit[0] + 1, hit[0] + 1 + pics))
+        ok = bool(todo)
+        for k in todo:
+            for ln in range(paras[k][0], paras[k][1] + 1):
+                at = line_tbl + 12 * ln
+                to = centered_like(struct.unpack_from('<I', body, at)[0])
+                if to is None:
+                    ok = False
+                else:
+                    struct.pack_into('<I', out, at, to)
+        if ok:
+            done += 1
+        else:
+            missed += 1
+    out = bytes(out)
+    if out != body:
+        if packed:
+            out = _deflate_hlt_body(out)
+            if out is None:
+                raise ValueError('다시 압축한 본문이 확인에 실패함')
+        tmp = path + '.d2hc'
+        with open(tmp, 'wb') as f:
+            f.write(data[:HLT_BODY_OFFSET] + out)
+        os.replace(tmp, path)
+    return done, missed
 
 
 def fix_rtf(path):
@@ -3135,7 +3819,7 @@ def make_review(src, dst):
                         print('review: 비교 문서 경고 - ' + ln[5:],
                               file=sys.stderr)
                         REVIEW_NOTES.append('비교 문서 - ' + ln[5:])
-                    elif ln.startswith('tables shown'):
+                    elif ln.startswith(('tables shown', 'NOTE ')):
                         print('review: ' + ln)
                 print('review: compare doc ->', cand)
                 return
@@ -3155,6 +3839,7 @@ def convert_one(src, dst, kind=None):
     del WARNINGS[:]
     del REVIEW_ISSUES[:]
     del REVIEW_NOTES[:]
+    del TBL_NOTES[:]
     for rep_ in (IMG_REPORT, FLAT_IMG_REPORT):
         rep_['ok'][:] = []
         rep_['fixed'][:] = []
@@ -3180,7 +3865,7 @@ def convert_one(src, dst, kind=None):
         paras = split_glued_headings(paras, en=(kind == 'pct_en'))
 
     def write_report():
-        if not (CHAR_REPORT or WARNINGS or img_lines):
+        if not (CHAR_REPORT or WARNINGS or img_lines or TBL_NOTES):
             # clean state: remove reports from a previous run so stale
             # warnings can't be mistaken for problems in THIS output
             for stale in (os.path.splitext(dst)[0] + '.charset.txt',
@@ -3200,6 +3885,10 @@ def convert_one(src, dst, kind=None):
                 f.write('!! %s\n' % w)
             if WARNINGS:
                 f.write('\n')
+            for ln in TBL_NOTES:
+                f.write('%s\n' % ln)
+            if TBL_NOTES:
+                f.write('\n')
             for k, ln in enumerate(img_lines):
                 f.write('%s%s\n' % ('   ' if k else '', ln))
             if img_lines:
@@ -3211,7 +3900,7 @@ def convert_one(src, dst, kind=None):
                         (ord(orig), orig, repl or '(삭제)', ctx))
         try:
             write_charset_docx(stem + '.charset.docx', WARNINGS, CHAR_REPORT,
-                               img_lines)
+                               img_lines, TBL_NOTES)
         except Exception as e:
             print('review: charset docx write failed (%r)' % e,
                   file=sys.stderr)

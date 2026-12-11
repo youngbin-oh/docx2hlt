@@ -188,11 +188,98 @@ folder is enough to install it on another PC.
 - **Microsoft Word** — needed when the docx contains OMML equations
   (`m:oMath`) or tables (`w:tbl`): `EqRender.exe` renders each
   equation **and each table** to a trimmed 300dpi TIFF (equations G4;
-  tables gray, made 1-bit G4 with dot-screen shading by docx2hlt) via
-  `Range.CopyAsPicture` → clipboard EMF → rasterize → crop. Tables keep
-  their full visual layout (grid, borders, merged cells) as an inline
-  image at their original document position — the alternative
+  tables gray, made 1-bit G4 with dot-screen shading by docx2hlt):
+  equations via `Range.EnhMetaFileBits` / `Range.CopyAsPicture` → EMF →
+  rasterize → crop, tables page by page via XPS (next paragraph). Tables
+  keep their full visual layout (grid, borders, merged cells) as an
+  inline image at their original document position — the alternative
   (flattening cells into paragraphs) loses the table structure.
+  **Tables, page by page** (`TABLE_METHOD = 'pages'` in docx2hlt.py,
+  handed to EqRender as `EQRENDER_TABLES`; the way the Word add-in's
+  `TableInlineTiffTransformer` works). Word itself breaks the table into
+  pages and every page becomes one picture. EqRender gives every section
+  of its temp copy a text area as tall as one picture (220 mm; margins
+  36 pt, no header/footer offset, no page border, mirror margins off),
+  keeps the rows whole (`Rows.AllowBreakAcrossPages` off, "keep with
+  next" and text wrapping cleared) and exports the table's range to XPS
+  (`Range.ExportAsFixedFormat`): Word lays a range out from the top of a
+  page of its section, without header and footer, over as many pages as
+  it takes. A page ends at a row border, heading rows marked "repeat"
+  are repeated, and nothing is copied anywhere, so the table keeps the
+  layout Word shows. (The add-in pastes the table into a blank document
+  first; there it takes that document's styles and is laid out
+  differently. `CopyAsPicture`, the way described after this one, fits
+  the columns of an auto-width table again, leaves out the table style's
+  paragraph spacing - rows came out 8 pt taller per paragraph in a
+  document whose defaults have space after -, draws a full-width table
+  in a 189 mm frame - 87% text size once fitted into 165 mm, right border
+  missing - and clips a table wider than that frame: a 257 mm table in a
+  landscape section lost its first column.)
+  The XPS pages are drawn at 300 dpi by WPF, the page's visual straight
+  into the bitmap with `EdgeMode.Aliased` (through a `VisualBrush`, as
+  the add-in does it, a 2 px border is spread over 3-5 gray pixels and
+  comes out 2-5 px thick once 1-bit), cropped to the ink and to one
+  common width. One export is enough for most tables: one page - one
+  picture (drawn smaller when wider than the page box); two pages that
+  together are at most 255 mm - exported again on one page and drawn
+  small enough for the box (the 15% rule below); otherwise the pages are
+  the pictures (a table scaled below 90% for its width is exported again
+  on taller pages, so that a picture still fills the box). A row taller
+  than the page runs off the sheet when kept whole (ink down to the
+  sheet's foot): the table is exported again with rows free to break,
+  and the border Word draws at such a break is whited out (the add-in's
+  `RemoveContinuationBorders`). A row only a little taller (it runs into
+  the bottom margin) stays whole and the table is drawn again that much
+  smaller. `tblmap.tsv` then has two more columns, `page` and the scale:
+  docx2hlt takes such parts as the pictures instead of joining and
+  cutting them. A table in a section with text columns or with
+  footnotes, or one whose export fails, goes the CopyAsPicture way.
+  `EQRENDER_ROWBREAK=doc` leaves the rows as the document has them (the
+  add-in's behaviour: pages are filled, a row may run on),
+  `EQRENDER_EDGE=aa` draws antialiased, `EQRENDER_SKIP_EQ=1` skips the
+  equations (table tests).
+  **The CopyAsPicture way** (`EQRENDER_TABLES=image` for every table;
+  otherwise only what the page export leaves).
+  `CopyAsPicture` lays the copied range out on one page
+  of the document's page size and drops what does not fit, so a table
+  running over a page used to come out as its first page only - the rest
+  was lost without a word. EqRender now gives every section of its temp
+  copy the tallest page Word allows (22 in, small margins, no
+  header/footer offset) before the tables are copied; one picture then
+  holds about 530 mm of table. A picture taller than 3/4 of that page
+  may still be cut (pagination hints are cleared first, so that a cut
+  picture is always about one page tall; the tallest inline picture in
+  the table is allowed for), so such a table is split in two between
+  rows (`Table.Split`; a column break at the row for a table with
+  vertically merged cells, where `Split` refuses with "cannot access
+  individual rows") and each half is copied again, until every part is
+  short enough to be whole. For tables with vertically merged cells
+  docx2hlt lists the rows no merged cell runs across (`tblsplit.tsv`:
+  ordinal, row count, rows), and the split takes the listed row nearest
+  the middle. Parts are `tblNNNN.tif`, `tblNNNN_02.tif`, ...;
+  `tblmap.tsv` is "ordinal, part, w_mm, h_mm". A single row taller than
+  the page cannot be drawn whole: it is reported (`TBLCUT`, a warning in
+  the review report). `EQRENDER_TRACE=1` prints the timing of each table
+  step to stderr.
+  A table is rendered at 300 dpi at its Word size and scaled down only
+  when wider than 165 mm. (It used to be fitted into 165x222 mm by its
+  picture frame, margins included, which gave every table of a
+  Letter-size document 87% of the resolution.) docx2hlt
+  (`join_table_parts`, `split_table_image`) stacks the parts and cuts a
+  table taller than the 222 mm page box (E-218) into pictures of about
+  equal height: at a row border (a thin horizontal line with clear rows
+  right above and below it; a full-width border before one that stops
+  at a merged cell; the border goes into both pictures), else through a
+  band of rows holding no ink but the vertical borders (one row taller
+  than the page box, a table without horizontal lines), else at the
+  limit. Up to 15% over the box - a table that fills one Word page - it
+  stays one picture and is scaled down, as before. In the XML the
+  pictures are consecutive `<p>` elements with one `<img>` each (inside
+  one `<p>` they are inline pictures that run on, side by side when
+  narrow: the PCT import drops `<br/>`, the domestic one starts an
+  unnumbered paragraph); a domestic 【표 N】 item holds them all in its
+  `<tables>` element. The review report lists every table that was cut
+  up or scaled.
   Because rendered tables/equations are pixels, their text is NOT
   subject to KIPO charset sanitization; unsupported characters inside
   them are harmless. Rendering is **retried a few times** before any
@@ -219,17 +306,32 @@ folder is enough to install it on another PC.
   when Word provides it: over a remote-desktop session each clipboard
   copy cost 5-10 s (148 equations: 21 min; 370 equations: would
   be ~50 min), EnhMetaFileBits ~0.2 s with the same drawing and mm size.
-  Tables stay on the clipboard, because EnhMetaFileBits lays out a table
+  Tables that go the CopyAsPicture way stay on the clipboard, because
+  EnhMetaFileBits lays out a table
   wider than the text column narrower than Word shows it (one
   table: 161 mm instead of its 180 mm grid). The EqRender timeout scales with
   the object count (15 s each, at least 600 s), and a timeout is not
   retried: retries only timed out again and each left a hidden WINWORD.
-  Rebuild with:
-  `csc -target:exe -out:EqRender.exe -r:System.Drawing.dll
-   -r:System.Windows.Forms.dll -r:Microsoft.CSharp.dll EqRender.cs`
+  Rebuild with (the XPS pages need WPF, in the framework's `WPF` folder):
+  `csc -target:exe -out:EqRender.exe
+   -lib:%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\WPF
+   -r:System.Drawing.dll -r:System.Windows.Forms.dll
+   -r:Microsoft.CSharp.dll -r:PresentationCore.dll
+   -r:PresentationFramework.dll -r:WindowsBase.dll -r:ReachFramework.dll
+   -r:System.Xaml.dll EqRender.cs`
 - `DocCmp.exe` — Word COM `CompareDocuments` driver for the
   `.compare.docx` review artifact. Rebuild with:
   `csc -target:exe -out:DocCmp.exe DocCmp.cs`
+- **Smart App Control** (Windows 11) blocks every unsigned program:
+  `EqRender.exe`, `DocCmp.exe`, `TerConv.exe` and `docx2hlt_gui.exe` are
+  built locally and carry no signature, so with it on they do not start
+  ("애플리케이션 제어 정책에서 이 파일을 차단했습니다", error 4551;
+  Code Integrity event 3077, policy `VerifiedAndReputableDesktop`).
+  `python.exe` (PSF-signed) and NKEditor still run, so a conversion goes
+  on without the Word step: equations become linear text, tables text
+  lists, and no `.compare.docx` is made - each reported as a warning.
+  State: `HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy`
+  `VerifiedAndReputablePolicyState` (1 on, 2 evaluation, 0 off).
 
 ## How it works — structured (patent) path
 
@@ -350,6 +452,33 @@ not synthesized by hand:
    - An image Pillow cannot open (e.g. a bare SVG without Word's PNG
      fallback) is left out with a warning (it used to be written raw
      under a .jpg name).
+   - **Centered paragraphs**: a paragraph that is centered in the docx -
+     directly, through its style chain, as a paragraph holding only a
+     display equation (`m:oMathPara`, which Word places by the
+     equation's own justification), or as the picture of a table that is
+     centered or too wide to stand beside the body paragraph's
+     first-line indent - is centered in the .hlt. Neither XML carries
+     this through the import: the domestic reader takes
+     `<p align="center">` but not for the picture of a 【표 N】 item, and
+     the application-body reader writes every body `<p>` with one fixed
+     justified paragraph format whatever its attributes (they all came
+     out indented and justified). So the saved .hlt is corrected
+     (`center_hlt_paragraphs`): each line of such a paragraph gets the
+     paragraph format of the centered title lines (【DESCRIPTION】,
+     【발명의 설명】: centered, no first-line indent, same line spacing).
+     The body layout this relies on - element records, text lines, the
+     12-byte-per-line paragraph-format table, the 72-byte paragraph
+     formats, the 8-byte-per-line paragraph-number table - is written
+     down above that function. Only the 4-byte format id of the lines
+     concerned is rewritten, in place; a body that is not laid out
+     exactly like that is left untouched and reported, and so is a
+     paragraph whose text is not the one the XML had under that number.
+     Right alignment is not carried (the forms have no right-aligned
+     paragraph format to borrow); cell paragraphs of a table that fell
+     back to text are not centered. Checked by re-opening the corrected
+     .hlt in NKEditor and exporting RTF - `\qc` on exactly those
+     paragraphs - for English PCT and domestic documents (2026-12-11).
+     Not yet run through 제출파일 변환.
 2. `nkwin.py` launches `NKEditor.exe <that xml>`. NKEditor imports the
    PatentCAFDOC XML and builds the native structured document tree.
    The driver waits for the structure pane's `SysTreeView32` to
@@ -547,7 +676,16 @@ to flat) additionally produces, next to the `.hlt`:
   DocCmp copies each such source table back in after the nearest
   non-empty paragraph before it (e.g. 【표 1】) and deletes it with
   tracking on, and re-inserts the image paragraph(s) right after it as a
-  tracked insertion. Tables that are still tables in the rtf (opinion
+  tracked insertion (every picture-only paragraph in a row, up to the
+  first paragraph with text: a long table is several pictures). The
+  anchor is looked for as a whole paragraph first - a caption such as
+  "Table 3" - and only then as part of one: the table used to land after
+  an earlier sentence that mentions it ("... given by Table 3."). Word
+  does not track the deletion of a table with merged cells: the copy was
+  simply gone again, and every later table was then searched from a
+  stale position ("anchor not found"). Such a table is now put back and
+  its text struck out instead (the empty grid stays when the change is
+  accepted); DocCmp prints a `NOTE` line for it. Tables that are still tables in the rtf (opinion
   tables) are left to Word's own compare. The anchor may differ only in
   its brackets (the PCT form's rtf writes 【표 1】 as [표 1], so the compare
   doc reads 【[표 1】]): DocCmp then takes the paragraph whose text without
