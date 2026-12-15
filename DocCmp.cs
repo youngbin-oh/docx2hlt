@@ -93,6 +93,36 @@ public class DocCmp
         SetProp(dCmp, "TrackRevisions", false);
     }
 
+    // The .hlt keeps no fields: a HYPERLINK, REF, SEQ ... field becomes its
+    // result text. Compared as is, Word marks every such field in the source
+    // as deleted and its (identical) text as inserted, CompareFields off or
+    // not - e.g. ClaimMaster's "potentially limiting language" HYPERLINK
+    // fields around words such as "necessarily". So the source's fields are
+    // turned into their result text first, in this read-only copy only.
+    // Fields that carry a picture or an object stay (EMBED, LINK,
+    // INCLUDEPICTURE, EQ, or any whose result holds an inline shape).
+    static int UnlinkFields(object doc)
+    {
+        object fields = Prop(Prop(doc, "Content"), "Fields");
+        int n = (int)Prop(fields, "Count"), done = 0;
+        for (int i = n; i >= 1; i--)
+        {
+            object f = Call(fields, "Item", i);
+            int type = (int)Prop(f, "Type");
+            // wdFieldEmbed 58, wdFieldLink 56, wdFieldIncludePicture 67,
+            // wdFieldFormula/EQ 49
+            if (type == 58 || type == 56 || type == 67 || type == 49)
+                continue;
+            object res = Prop(f, "Result");
+            if (res != null &&
+                (int)Prop(Prop(res, "InlineShapes"), "Count") > 0)
+                continue;
+            Call(f, "Unlink");
+            done++;
+        }
+        return done;
+    }
+
     // 【】 and [] dropped: the PCT form's rtf writes 【표 1】 as [표 1], and
     // the compare doc then holds 【[표 1】] (old brackets deleted, new ones
     // inserted), which the anchor text no longer matches as a whole
@@ -317,7 +347,19 @@ public class DocCmp
             object[] oargs = new object[16];
             oargs[0] = orig;
             for (int i = 1; i < oargs.Length; i++) oargs[i] = M;
+            oargs[2] = true;                    // ReadOnly: never saved
             dOrig = Call(docs, "Open", oargs);
+            try
+            {
+                int nf = UnlinkFields(dOrig);
+                if (nf > 0)
+                    Console.WriteLine("NOTE fields unlinked before compare: " + nf);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("WARN field unlink failed: " +
+                    (ex.InnerException ?? ex).Message);
+            }
 
             object[] rargs = new object[16];
             rargs[0] = rev;

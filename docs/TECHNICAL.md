@@ -327,6 +327,15 @@ folder is enough to install it on another PC.
 - `DocCmp.exe` — Word COM `CompareDocuments` driver for the
   `.compare.docx` review artifact. Rebuild with:
   `csc -target:exe -out:DocCmp.exe DocCmp.cs`
+  It opens the source read-only and first turns its fields into their
+  result text (Field.Unlink; EMBED, LINK, INCLUDEPICTURE, EQ and fields
+  holding a picture stay): the .hlt keeps no fields, and Word marks a
+  field against the same plain text as deleted + inserted even with
+  CompareFields off (ClaimMaster wraps words such as "necessarily" in
+  HYPERLINK fields). EqRender and DocCmp get a copy of the source under
+  a fresh random name (`word_copy`): after a crash Word asks about the
+  file's path again in a dialog DisplayAlerts does not suppress, which
+  blocks the hidden Word.
 - **Smart App Control** (Windows 11) blocks every unsigned program:
   `EqRender.exe`, `DocCmp.exe`, `TerConv.exe` and `docx2hlt_gui.exe` are
   built locally and carry no signature, so with it on they do not start
@@ -684,7 +693,10 @@ survive a CP949-encoded `.hlt`.
   …). Unmappable chars are dropped rather than silently becoming `?`.
 - Whenever a substitution/drop happens, a review file
   `<name>.charset.docx` (a Word table: 코드포인트 | 원본 | 치환 | 문맥)
-  is written next to the output. A plain-text `<name>.charset.txt` is
+  is written next to the output. 문맥 is the original (pre-substitution)
+  paragraph text around the char - about 18 chars each side, cut at
+  spaces, with the char itself in red bold; it used to be the first 40
+  chars of the char's run, which often did not contain it. A plain-text `<name>.charset.txt` is
   written only when the .docx cannot be; it used to be written every
   time as a second copy of the same report, and one left by an older
   version is removed.

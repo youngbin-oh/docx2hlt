@@ -628,10 +628,24 @@ def para_runs(p, styles, rels, media, eqs=None):
     nchar = [0]
     eq_ord, eq_img = eqs if eqs else ({}, {})
 
+    # raw (pre-substitution) paragraph text and, per report row added
+    # here, the offset of its char in it: the 문맥 column is cut from this
+    # around the char once the whole paragraph is read (it used to be the
+    # first 40 chars of the run, which often did not contain the char)
+    raw = []
+    rawlen = [0]
+    hits = []
+
     def add_text(text, mask, sz, color, ctx=None):
         if text:
-            text = sanitize_text(text, CHAR_REPORT,
-                                 ctx if ctx is not None else text[:40])
+            k0 = len(CHAR_REPORT)
+            pos = []
+            clean = sanitize_text(text, CHAR_REPORT, ctx or '', pos)
+            for k, off in zip(range(k0, len(CHAR_REPORT)), pos):
+                hits.append((k, rawlen[0] + off))
+            raw.append(text)
+            rawlen[0] += len(text)
+            text = clean
             if text:
                 runs.append((text, mask, sz, color))
                 nchar[0] += len(text)
@@ -685,7 +699,7 @@ def para_runs(p, styles, rels, media, eqs=None):
                            int(round(h_mm * 36000)), nchar[0]))
         else:
             text = _math_text(node)
-            add_text(text, 0, base[1], base[2], '(수식) ' + text[:37])
+            add_text(text, 0, base[1], base[2], '(수식) ')
 
     def do_run(r):
         mask, sz, color = run_props(r, base, styles)
@@ -752,6 +766,12 @@ def para_runs(p, styles, rels, media, eqs=None):
             .lstrip().startswith('【'):
         add_text(label, 0, base[1], base[2])
     walk(p)
+    if hits:
+        whole = ''.join(raw)
+        for k, off in hits:
+            o, r, lab = CHAR_REPORT[k]
+            pre, post = char_context(whole, off)
+            CHAR_REPORT[k] = (o, r, (lab + pre, post))
     return runs, images, pp
 
 
@@ -1081,15 +1101,35 @@ CHAR_SUBS = {
 }
 
 
-def sanitize_text(s, report=None, where=''):
+def char_context(text, off, span=18):
+    """(before, after): the words around text[off] - at most about `span`
+    chars on each side, cut at a space when one is near so words stay
+    whole, '…' where the paragraph goes on. The char itself is in neither."""
+    t = re.sub(r'\s', ' ', text)
+    a, b = max(0, off - span), min(len(t), off + 1 + span)
+    if a > 0:
+        sp = t.find(' ', a, off)
+        if sp != -1:
+            a = sp + 1
+    if b < len(t):
+        sp = t.rfind(' ', off + 1, b)
+        if sp != -1:
+            b = sp
+    pre = ('…' if a > 0 else '') + t[a:off]
+    post = t[off + 1:b] + ('…' if b < len(t) else '')
+    return pre, post
+
+
+def sanitize_text(s, report=None, where='', positions=None):
     """Map every char not in the KIPO set to a supported substitute.
     Appends (orig, replacement, context) rows to `report` (or drops the char
-    when nothing is mappable). Returns the cleaned string."""
+    when nothing is mappable), and the char's offset in `s` to `positions`
+    when given. Returns the cleaned string."""
     allowed = kipo_chars()
     if allowed is None:
         return s
     out = []
-    for ch in s:
+    for i, ch in enumerate(s):
         if ch in allowed or ch in '\t':
             out.append(ch)
             continue
@@ -1102,11 +1142,15 @@ def sanitize_text(s, report=None, where=''):
             repl = ''                       # unrepresentable: drop, but report
         if report is not None:
             report.append((ch, repl, where))
+            if positions is not None:
+                positions.append(i)
         out.append(repl)
     return ''.join(out)
 
 
-CHAR_REPORT = []          # (orig, replacement, paragraph snippet) rows
+CHAR_REPORT = []          # (orig, replacement, context) rows; context is
+                          # (text before, text after) the char once
+                          # para_runs has read the whole paragraph
 
 
 def _w_text(s):
@@ -1129,9 +1173,18 @@ def write_charset_docx(path, warnings, rows, notes=(), tables=()):
                    for h in ('코드포인트', '원본', '치환', '문맥')) +
            '</w:tr>')
     for orig, repl, ctx in rows:
-        cells = ('U+%04X' % ord(orig), orig, repl or '(삭제)', ctx)
+        cells = [_w_text(c) for c in
+                 ('U+%04X' % ord(orig), orig, repl or '(삭제)')]
+        if isinstance(ctx, tuple):
+            # the original char, red and bold, between its neighbours
+            cells.append(_w_text(ctx[0]) +
+                         '<w:r><w:rPr><w:b/><w:color w:val="C00000"/>'
+                         '</w:rPr><w:t xml:space="preserve">%s</w:t></w:r>'
+                         % _esc(orig) + _w_text(ctx[1]))
+        else:
+            cells.append(_w_text(ctx))
         trs.append('<w:tr>' +
-                   ''.join('<w:tc><w:p>%s</w:p></w:tc>' % _w_text(c)
+                   ''.join('<w:tc><w:p>%s</w:p></w:tc>' % c
                            for c in cells) +
                    '</w:tr>')
     warn_xml = ''.join(
@@ -3091,6 +3144,34 @@ def run_with_progress(cmd, limit, imgdir, n_math, n_tbl, env=None):
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
+_WORD_COPIES = {}
+
+
+def word_copy(src):
+    """A copy of `src` under a fresh random name, for Word to open
+    (EqRender, DocCmp). Once Word crashes or is killed while a file is
+    open, it remembers the path and the next time asks, in a dialog that
+    DisplayAlerts does not suppress, whether to open it or recover data -
+    in our hidden Word nobody sees it, and every render/compare of that
+    file then fails or hangs (seen 2026-12-15 on SP26931-PCT2.docx). A
+    new name per run is never on that list. Falls back to `src` when the
+    copy cannot be made."""
+    key = os.path.abspath(src)
+    hit = _WORD_COPIES.get(key)
+    if hit and os.path.exists(hit):
+        return hit
+    import shutil
+    try:
+        d = tempfile.mkdtemp(prefix='d2h_wd')
+        TEMP_DIRS.append(d)
+        cp = os.path.join(d, 'd2h%s.docx' % os.urandom(3).hex())
+        shutil.copyfile(src, cp)
+    except OSError:
+        return src
+    _WORD_COPIES[key] = cp
+    return cp
+
+
 def render_objects(src, imgdir, tables=True):
     """Render the docx's OMML equations AND top-level tables to trimmed
     300dpi G4 TIFFs via EqRender.exe + Word COM (Range.CopyAsPicture ->
@@ -3206,7 +3287,8 @@ def render_objects(src, imgdir, tables=True):
         env.setdefault('EQRENDER_TABLES', TABLE_METHOD)
         for attempt in range(4):
             try:
-                r = run_with_progress([EQRENDER, src, imgdir], limit,
+                r = run_with_progress([EQRENDER, word_copy(src), imgdir],
+                                      limit,
                                       imgdir, n_math, n_tbl, env=env)
                 last_err = (r.stderr or r.stdout or '').strip()[-300:]
                 eqs = read_map('eqmap.tsv', 'eq')
@@ -3905,6 +3987,17 @@ def fix_rtf(path):
             f.write(b'}' * depth)
 
 
+def _error_gist(text, limit=300):
+    """The informative part of a .NET failure dump: the exception lines
+    (its type and message, and those of inner exceptions), not the stack
+    trace's '위치:'/'at' lines - keeping the last 200 chars used to leave
+    only stack frames, as in 'target, Object[] providedArgs, ...'."""
+    lines = [ln.strip() for ln in (text or '').splitlines() if ln.strip()]
+    keep = [ln for ln in lines
+            if not ln.startswith(('위치:', 'at ', '---'))]
+    return ' / '.join(keep or lines)[:limit]
+
+
 def make_review(src, dst):
     """Human-review artifacts after `dst` (.hlt) exists:
       - export the .hlt back to <stem>.rtf through NKEditor (what the
@@ -3973,7 +4066,7 @@ def make_review(src, dst):
     try:
         for cand in (cmpdoc, base + '.compare-new.docx'):
             with Stage('Word로 원본 docx와 비교 문서 만들기'):
-                r = subprocess.run([DOCCMP, src, rtfdst, cand],
+                r = subprocess.run([DOCCMP, word_copy(src), rtfdst, cand],
                                    capture_output=True, timeout=300)
             if r.returncode == 0 and os.path.exists(cand):
                 for ln in _decode_output(r.stdout).splitlines():
@@ -3987,9 +4080,8 @@ def make_review(src, dst):
                         print('review: ' + ln)
                 print('review: compare doc ->', cand)
                 return
-        issue('비교 문서 생성 실패 - %s'
-              % (_decode_output(r.stderr) or _decode_output(r.stdout)
-                 ).strip()[-200:])
+        issue('비교 문서 생성 실패 - %s' % _error_gist(
+            _decode_output(r.stderr) or _decode_output(r.stdout)))
     except Exception as e:
         issue('비교 문서 생성 실패 - %r' % e)
 
@@ -4079,7 +4171,9 @@ def convert_one(src, dst, kind=None):
                 f.write('chars not representable in KIPO editor — '
                         'substituted or dropped during conversion\n\n')
                 for orig, repl, ctx in CHAR_REPORT:
-                    f.write('U+%04X %r -> %r   …%s\n' %
+                    if isinstance(ctx, tuple):
+                        ctx = '%s[%s]%s' % (ctx[0], orig, ctx[1])
+                    f.write('U+%04X %r -> %r   %s\n' %
                             (ord(orig), orig, repl or '(삭제)', ctx))
         subs = sum(1 for _o, r, _c in CHAR_REPORT if r)
         drops = len(CHAR_REPORT) - subs
