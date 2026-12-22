@@ -411,6 +411,17 @@ public class DocCmp
         return restored;
     }
 
+    // NKEditor's RTF names one font, but Word gives its Normal style that font
+    // only for ASCII and East Asian text; the rest (curly quotes, dashes ...)
+    // falls to the theme's 맑은 고딕 and looked like a changed character.
+    static void UseEditorFont(object dCmp)
+    {
+        object font = Prop(Call(Prop(dCmp, "Styles"), "Item", -1), "Font"); // wdStyleNormal
+        string name = (string)Prop(font, "NameFarEast");
+        if (!string.IsNullOrEmpty(name) && name == (string)Prop(font, "NameAscii"))
+            SetProp(font, "NameOther", name);
+    }
+
     public static int Main(string[] args)
     {
         if (args.Length < 3)
@@ -535,6 +546,13 @@ public class DocCmp
                     Console.WriteLine("WARN combining-mark pictures not marked: " +
                         (ex.InnerException ?? ex).Message);
                 }
+            }
+
+            try { UseEditorFont(dCmp); }
+            catch (Exception ex)
+            {
+                Console.WriteLine("NOTE editor font not set: " +
+                    (ex.InnerException ?? ex).Message);
             }
 
             // SaveAs2(FileName, FileFormat=16 wdFormatDocumentDefault)
