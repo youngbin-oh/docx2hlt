@@ -137,6 +137,126 @@ internal static class EqRender
         }
     }
 
+    // EQRENDER_SKIP_TBL=1: the caller puts tables in as tables, so only the
+    // equations are wanted, those inside tables included
+    private static readonly bool SkipTables =
+        Environment.GetEnvironmentVariable("EQRENDER_SKIP_TBL") == "1";
+
+    // EQRENDER_FAIL_TBL=n: table n fails to render (tests)
+    private static readonly int FailTable = ParseInt(
+        Environment.GetEnvironmentVariable("EQRENDER_FAIL_TBL"));
+
+    private static int ParseInt(string v)
+    {
+        int n;
+        return int.TryParse(v, out n) ? n : 0;
+    }
+
+    private static dynamic OpenCopy(dynamic app, string copy)
+    {
+        return app.Documents.Open(
+            copy, ConfirmConversions: false, ReadOnly: true,
+            AddToRecentFiles: false, Visible: false,
+            OpenAndRepair: true, NoEncodingDialog: true);
+    }
+
+    // {start, end, ordinal} of the top-level tables that will be pictures;
+    // the ordinal counts every top-level table. One holding tracked deletions
+    // is not drawn (see Run), so it is left out.
+    private static List<int[]> PictureTables(dynamic doc)
+    {
+        var spans = new List<int[]>();
+        dynamic tables = doc.Tables;
+        int n = 0, ord = 0;
+        try { n = tables.Count; } catch { }
+        for (int i = 1; i <= n; i++)
+        {
+            dynamic tbl = null, r = null;
+            try
+            {
+                tbl = tables[i];
+                int nest = 1;
+                try { nest = tbl.NestingLevel; } catch { }
+                if (nest != 1) continue;
+                ord++;
+                r = tbl.Range;
+                if (!ContainsDeletedRevision(r))
+                {
+                    spans.Add(new[] { (int)r.Start, (int)r.End, ord });
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("tbl " + i + " (span): " + ex.Message);
+            }
+            finally
+            {
+                Release((object)r); Release((object)tbl);
+            }
+        }
+        Release((object)tables);
+        return spans;
+    }
+
+    // Ordinal of the table in `spans` that holds equation i, or 0.
+    private static int TableOf(dynamic omaths, int i, List<int[]> spans)
+    {
+        dynamic om = null, r = null;
+        try
+        {
+            om = omaths[i];
+            r = om.Range;
+            int at = r.Start;
+            foreach (var s in spans)
+            {
+                if (at >= s[0] && at < s[1]) return s[2];
+            }
+        }
+        catch { }
+        finally
+        {
+            Release((object)r); Release((object)om);
+        }
+        return 0;
+    }
+
+    // Equation i as eqNNNN.tif plus its line in `map`.
+    private static void RenderEquation(dynamic omaths, int i, string outdir,
+        StringWriter map, ref int rendered, ref int skipped)
+    {
+        dynamic om = null;
+        dynamic range = null;
+        try
+        {
+            om = omaths[i];
+            if (ContainsDeletedRevision(om.Range))
+            {
+                skipped++;
+                return;
+            }
+            range = om.Range.Duplicate;
+            byte[] emf = RangeEmfBits(range) ?? CopyRangeAsEmf(range);
+            if (emf == null || emf.Length == 0)
+            {
+                Console.Error.WriteLine("eq " + i + ": no EMF on clipboard");
+                return;
+            }
+            string tif = Path.Combine(outdir, string.Format("eq{0:D4}.tif", i));
+            float wmm, hmm;
+            SaveTrimmedTiff(UnclipEquationEmf(emf), tif, out wmm, out hmm);
+            map.WriteLine(i + "\t" + Mm(wmm) + "\t" + Mm(hmm));
+            rendered++;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("eq " + i + ": " + ex.Message);
+        }
+        finally
+        {
+            Release((object)range); Release((object)om);
+        }
+    }
+
     private static int Run(string srcPath, string outdir)
     {
         Directory.CreateDirectory(outdir);
@@ -163,10 +283,7 @@ internal static class EqRender
             app.Options.CheckGrammarAsYouType = false;
             app.Options.CheckSpellingAsYouType = false;
             app.AutomationSecurity = 3;         // msoAutomationSecurityForceDisable
-            doc = app.Documents.Open(
-                copy, ConfirmConversions: false, ReadOnly: true,
-                AddToRecentFiles: false, Visible: false,
-                OpenAndRepair: true, NoEncodingDialog: true);
+            doc = OpenCopy(app, copy);
 
             dynamic omaths = doc.OMaths;
             int count = 0;
@@ -177,44 +294,24 @@ internal static class EqRender
             }
             Console.WriteLine("OMATHS " + count);
 
+            // An equation in a table that becomes a picture is part of that
+            // picture: only the others are drawn here. A table that then
+            // fails to render has its cells flattened to text, which needs
+            // its equations after all: those are drawn at the end.
+            var spans = SkipTables ? new List<int[]>() : PictureTables(doc);
+            var inTable = new SortedDictionary<int, List<int>>();
             for (int i = 1; i <= count; i++)
             {
-                dynamic om = null;
-                dynamic range = null;
-                try
+                int k = spans.Count > 0 ? TableOf(omaths, i, spans) : 0;
+                if (k > 0)
                 {
-                    om = omaths[i];
-                    if (ContainsDeletedRevision(om.Range))
-                    {
-                        eqSkipped++;
-                        continue;
-                    }
-                    range = om.Range.Duplicate;
-                    byte[] emf = RangeEmfBits(range) ?? CopyRangeAsEmf(range);
-                    if (emf == null || emf.Length == 0)
-                    {
-                        Console.Error.WriteLine("eq " + i + ": no EMF on clipboard");
-                        continue;
-                    }
-                    string tif = Path.Combine(outdir, string.Format("eq{0:D4}.tif", i));
-                    float wmm, hmm;
-                    SaveTrimmedTiff(UnclipEquationEmf(emf), tif, out wmm, out hmm);
-                    map.WriteLine(i + "\t" + Mm(wmm) + "\t" + Mm(hmm));
-                    rendered++;
+                    if (!inTable.ContainsKey(k)) inTable[k] = new List<int>();
+                    inTable[k].Add(i);
+                    continue;
                 }
-                catch (Exception ex)
-                {
-                    Console.Error.WriteLine("eq " + i + ": " + ex.Message);
-                }
-                finally
-                {
-                    Release((object)range); Release((object)om);
-                }
+                RenderEquation(omaths, i, outdir, map, ref rendered, ref eqSkipped);
             }
             Release((object)omaths);
-            Console.WriteLine(string.Format(
-                "EQSUMMARY total={0} skipped={1} rendered={2}",
-                count, eqSkipped, rendered));
 
             // Tables: same visual pipeline — every top-level w:tbl
             // (NestingLevel 1) becomes tbl<ordinal>.tif (plus
@@ -226,7 +323,10 @@ internal static class EqRender
             // table's text.
             dynamic tables = doc.Tables;
             int tcount = 0;
-            try { tcount = tables.Count; } catch { }
+            if (!SkipTables)
+            {
+                try { tcount = tables.Count; } catch { }
+            }
             Console.WriteLine("TABLES " + tcount);
 
             // Ordinals first: the tables are then rendered from the last one
@@ -289,6 +389,10 @@ internal static class EqRender
                     {
                         tblSkipped++;
                         continue;
+                    }
+                    if (FailTable == ordinal[i])
+                    {
+                        throw new Exception("EQRENDER_FAIL_TBL");
                     }
                     string lines = null;
                     if (TablePages)
@@ -356,6 +460,34 @@ internal static class EqRender
             Console.WriteLine(string.Format(
                 "TBLSUMMARY toplevel={0} skipped={1} rendered={2}",
                 topLvl, tblSkipped, tblRendered));
+
+            int inPictures = 0;
+            var late = new List<int>();
+            foreach (var kv in inTable)
+            {
+                if (tlines.ContainsKey(kv.Key)) inPictures += kv.Value.Count;
+                else late.AddRange(kv.Value);
+            }
+            if (late.Count > 0)
+            {
+                // the table step changed page size and tables: start from
+                // the file again, so these come out like the others
+                doc.Close(false);
+                Release((object)doc);
+                doc = null;
+                doc = OpenCopy(app, copy);
+                dynamic again = doc.OMaths;
+                foreach (int i in late)
+                {
+                    RenderEquation(again, i, outdir, map, ref rendered, ref eqSkipped);
+                }
+                Release((object)again);
+            }
+            Console.WriteLine("EQINTABLES pictured=" + inPictures +
+                " redrawn=" + late.Count);
+            Console.WriteLine(string.Format(
+                "EQSUMMARY total={0} skipped={1} rendered={2}",
+                count, eqSkipped + inPictures, rendered));
         }
         finally
         {

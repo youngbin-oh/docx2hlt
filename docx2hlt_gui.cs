@@ -84,7 +84,7 @@ class MainForm : Form
     TextBox txtOut;
     Button btnBrowse, btnAdd, btnCancel, btnClear, btnOpen;
     ComboBox cmbKind, cmbTables;
-    CheckBox chkImg, chkReview, chkVisible, chkLog;
+    CheckBox chkImg, chkComb, chkReview, chkVisible, chkLog;
     ComboBox cmbOpen;
     ToolStripStatusLabel status;
     // loading settings must not write them back half-loaded
@@ -153,7 +153,7 @@ class MainForm : Form
         grid.Dock = DockStyle.Fill;
         grid.AutoSize = true;
         grid.ColumnCount = 4;
-        grid.RowCount = 9;
+        grid.RowCount = 10;
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -250,6 +250,14 @@ class MainForm : Form
                                 "편집기 기본값이 됩니다");
         grid.Controls.Add(tblHint, 2, 8);
         grid.SetColumnSpan(tblHint, 2);
+        // --combining-tiff / --no-combining-tiff; docx2hlt.py reads the saved
+        // value too, for the right-click menu
+        grid.Controls.Add(MakeLabel("결합 문자:"), 0, 9);
+        chkComb = MakeCheck("글자로 입력한 결합 문자(x\u0303, x\u0302, x\u0304 등)를 " +
+                            "작은 그림(TIFF)으로 넣기 - 끄면 부호가 빠지고 " +
+                            "글자만 남습니다", true);
+        grid.Controls.Add(chkComb, 1, 9);
+        grid.SetColumnSpan(chkComb, 3);
         opt.Controls.Add(grid);
         root.Controls.Add(opt, 0, 1);
         rbCustom.CheckedChanged += delegate { OutModeChanged(); };
@@ -636,6 +644,8 @@ class MainForm : Form
                     (chkImg.Checked ? "" : " --no-image-convert") +
                     (cmbTables.SelectedIndex == 1 ? " --tables=table"
                                                   : " --tables=image") +
+                    (chkComb.Checked ? " --combining-tiff"
+                                     : " --no-combining-tiff") +
                     (chkReview.Checked ? "" : " --no-review") +
                     (chkVisible.Checked ? " --nk-visible" : "") +
                     (chkLog.Checked ? " " + Q("--log-dir=" + LogDir) : "");
@@ -1027,6 +1037,8 @@ class MainForm : Form
                 rbCustom.Checked = true;
             if (kv.TryGetValue("image_convert", out v))
                 chkImg.Checked = v != "0";
+            if (kv.TryGetValue("combining", out v))
+                chkComb.Checked = v != "0";
             if (kv.TryGetValue("make_review", out v))
                 chkReview.Checked = v != "0";
             if (kv.TryGetValue("nk_visible", out v))
@@ -1056,6 +1068,7 @@ class MainForm : Form
                 "out_mode=" + (rbCustom.Checked ? "custom" : "same"),
                 "out_dir=" + txtOut.Text,
                 "image_convert=" + (chkImg.Checked ? "1" : "0"),
+                "combining=" + (chkComb.Checked ? "1" : "0"),
                 "make_review=" + (chkReview.Checked ? "1" : "0"),
                 "nk_visible=" + (chkVisible.Checked ? "1" : "0"),
                 "save_log=" + (chkLog.Checked ? "1" : "0"),

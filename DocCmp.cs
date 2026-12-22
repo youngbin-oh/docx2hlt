@@ -51,6 +51,103 @@ public class DocCmp
     // the nearest non-empty paragraph before it (e.g. 【표 1】), and delete it
     // with tracking on — it then reads as a tracked table deletion next to
     // the inserted image.
+    // Replace the untracked range `sr` by a copy of itself, inserted tracked.
+    static void MarkInserted(object dCmp, object sr)
+    {
+        int a = (int)Prop(sr, "Start"), b = (int)Prop(sr, "End");
+        SetProp(dCmp, "TrackRevisions", true);
+        SetProp(Call(dCmp, "Range", a, a), "FormattedText",
+                Prop(sr, "FormattedText"));
+        SetProp(dCmp, "TrackRevisions", false);
+        int len = b - a;
+        Call(Call(dCmp, "Range", a + len, b + len), "Delete");
+    }
+
+    // Letters with a combining mark in `s`, typed as two chars or as one.
+    static int MarkedLetters(string s)
+    {
+        int n = 0;
+        bool on = false;
+        foreach (char c in (s ?? "").Normalize(System.Text.NormalizationForm.FormD))
+        {
+            bool mark = System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c)
+                == System.Globalization.UnicodeCategory.NonSpacingMark;
+            if (mark && !on) n++;
+            on = mark;
+        }
+        return n;
+    }
+
+    // The one untracked inline picture that is exactly [a, a+1), or null.
+    static object UntrackedPicture(object dCmp, int a)
+    {
+        if (a < 0) return null;
+        object r = Call(dCmp, "Range", a, a + 1);
+        if ((int)Prop(Prop(r, "InlineShapes"), "Count") != 1 ||
+            (int)Prop(Prop(r, "Revisions"), "Count") > 0)
+            return null;
+        return r;
+    }
+
+    // docx2hlt puts a typed letter with a combining mark (x + U+0303) in as a
+    // small picture. Word's compare shows the letter as deleted but leaves the
+    // picture untracked: mark the pictures standing next to such a deletion as
+    // inserted, so that accept / reject all give either version whole. Word
+    // puts the picture before the deletion, or, when the text before it is
+    // struck and rewritten too, after that insertion.
+    static int MarkCombiningPictures(object app, object dOrig, object dCmp)
+    {
+        if (MarkedLetters((string)Prop(Prop(dOrig, "Content"), "Text")) == 0)
+            return 0;
+        var dels = new System.Collections.Generic.List<int[]>();
+        var ins = new System.Collections.Generic.Dictionary<int, int>();
+        foreach (object rev in (System.Collections.IEnumerable)
+                 Prop(dCmp, "Revisions"))
+        {
+            int type = (int)Prop(rev, "Type");
+            if (type != 1 && type != 2) continue;   // insert, delete
+            object r = Prop(rev, "Range");
+            int a = (int)Prop(r, "Start"), b = (int)Prop(r, "End");
+            if (type == 1) { ins[a] = b; continue; }
+            int n = MarkedLetters((string)Prop(r, "Text"));
+            if (n > 0) dels.Add(new[] { a, b, n });
+        }
+        object oldTrack = Prop(dCmp, "TrackRevisions");
+        object oldUser = Prop(app, "UserName");
+        int done = 0;
+        try
+        {
+            SetProp(app, "UserName", "비교");
+            // from the end: marking keeps every earlier position
+            for (int i = dels.Count - 1; i >= 0; i--)
+            {
+                int a = dels[i][0], b = dels[i][1], left = dels[i][2];
+                int e;
+                while (ins.TryGetValue(b, out e) && e > b) b = e;
+                object pic;
+                if (b > dels[i][1])
+                    for (int at = b + left - 1; at >= b; at--)
+                        if ((pic = UntrackedPicture(dCmp, at)) != null)
+                        {
+                            MarkInserted(dCmp, pic);
+                            left--; done++;
+                        }
+                for (int at = a - 1; left > 0 &&
+                     (pic = UntrackedPicture(dCmp, at)) != null; at--)
+                {
+                    MarkInserted(dCmp, pic);
+                    left--; done++;
+                }
+            }
+        }
+        finally
+        {
+            try { SetProp(dCmp, "TrackRevisions", oldTrack); } catch { }
+            try { SetProp(app, "UserName", oldUser); } catch { }
+        }
+        return done;
+    }
+
     // Word's compare leaves the table's replacement image as an untracked run
     // (only its paragraph mark is a revision), so Reject All would keep it.
     // Re-insert each image of the picture-only paragraphs right after `pos`
@@ -79,13 +176,7 @@ public class DocCmp
             {
                 object sr = Prop(Call(shapes, "Item", s), "Range");
                 if ((int)Prop(Prop(sr, "Revisions"), "Count") > 0) continue;
-                int a = (int)Prop(sr, "Start"), b = (int)Prop(sr, "End");
-                SetProp(dCmp, "TrackRevisions", true);
-                SetProp(Call(dCmp, "Range", a, a), "FormattedText",
-                        Prop(sr, "FormattedText"));
-                SetProp(dCmp, "TrackRevisions", false);
-                int len = b - a;
-                Call(Call(dCmp, "Range", a + len, b + len), "Delete");
+                MarkInserted(dCmp, sr);
             }
             if (ns > 0) seen = true;
             try { para = Call(para, "Next"); } catch { para = null; }
@@ -427,6 +518,21 @@ public class DocCmp
                 catch (Exception ex)
                 {
                     Console.WriteLine("WARN table restore failed: " +
+                        (ex.InnerException ?? ex).Message);
+                }
+            }
+
+            if (!fmt)
+            {
+                try
+                {
+                    int np = MarkCombiningPictures(app, dOrig, dCmp);
+                    if (np > 0)
+                        Console.WriteLine("NOTE combining-mark pictures shown as insertions: " + np);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("WARN combining-mark pictures not marked: " +
                         (ex.InnerException ?? ex).Message);
                 }
             }

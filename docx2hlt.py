@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import tempfile
+import unicodedata
 import zipfile
 import zlib
 from xml.etree import ElementTree as ET
@@ -169,6 +170,63 @@ def para_style_fmt(p, styles):
     return (base[0], base[2], base[3])
 
 
+# East Asian fonts that draw '～' (U+FF5E) at mid-height, by the start of the
+# name (measured). 바탕, 굴림, 돋움, 궁서 and the HY fonts draw it raised, as
+# NKEditor does; an unlisted font keeps the char as it is.
+MID_TILDE_FONTS = ('맑은 고딕', 'malgun gothic', '함초롬', 'hcr ', '한컴',
+                   'hancom', 'noto s')
+
+
+def _ea_font(rpr, theme):
+    """The East Asian font a w:rPr names (theme fonts resolved), or None."""
+    rf = rpr.find(W + 'rFonts') if rpr is not None else None
+    if rf is None:
+        return None
+    t = rf.get(W + 'eastAsiaTheme')
+    if t:
+        return theme.get('major' if t.startswith('major') else 'minor')
+    return rf.get(W + 'eastAsia')
+
+
+def _theme_ea_fonts(zf):
+    """{'major'/'minor': Korean font} of the document theme."""
+    out = {}
+    try:
+        root = ET.fromstring(zf.read('word/theme/theme1.xml'))
+    except (KeyError, ET.ParseError):
+        return out
+    for k in ('major', 'minor'):
+        f = root.find('.//' + A + k + 'Font')
+        if f is None:
+            continue
+        ea = f.find(A + 'ea')
+        name = ea.get('typeface') if ea is not None else None
+        if not name:
+            name = next((x.get('typeface') for x in f.findall(A + 'font')
+                         if x.get('script') == 'Hang'), None)
+        if name:
+            out[k] = name
+    return out
+
+
+def mid_tilde_font(r, p, styles):
+    """True when run `r` of paragraph `p` is set in a MID_TILDE_FONTS font.
+    '～' is always drawn in the East Asian font: the run's own, else its
+    character style's, the paragraph style's, the document default."""
+    fonts, theme = styles.get('\x00eaf', (({}, {}), None))[0]
+    rpr = r.find(W + 'rPr')
+    name = _ea_font(rpr, theme)
+    if not name and rpr is not None:
+        rs = rpr.find(W + 'rStyle')
+        name = fonts.get(rs.get(W + 'val')) if rs is not None else None
+    if not name:
+        ps = p.find(W + 'pPr/' + W + 'pStyle')
+        sid = (ps.get(W + 'val') if ps is not None
+               else styles.get('\x00pdef', (None, None))[0])
+        name = fonts.get(sid) or fonts.get(None)
+    return bool(name) and name.lower().startswith(MID_TILDE_FONTS)
+
+
 def rpr_props(rpr):
     """(mask, clearMask, sizeHalfPt, colorBGR) from a w:rPr element
     (-1 = unspecified; clearMask = bits explicitly turned off)."""
@@ -263,6 +321,22 @@ def load_styles(zf):
         if st.get(W + 'type') == 'paragraph' and _on_attr(st.get(W + 'default')):
             out['\x00pdef'] = (st.get(W + 'styleId'), None)
             break
+    # East Asian font per style through the basedOn chain; None = docDefaults
+    theme = _theme_ea_fonts(zf)
+    own = {st.get(W + 'styleId'): _ea_font(st.find(W + 'rPr'), theme)
+           for st in root.findall(W + 'style')}
+
+    def chain_font(sid, seen=()):
+        while sid and sid not in seen and sid in raw:
+            if own.get(sid):
+                return own[sid]
+            seen += (sid,)
+            sid = raw[sid][1]
+        return None
+    fonts = {sid: chain_font(sid) for sid in raw}
+    fonts[None] = _ea_font(root.find(
+        W + 'docDefaults/' + W + 'rPrDefault/' + W + 'rPr'), theme)
+    out['\x00eaf'] = ((fonts, theme), None)
     # docDefaults: the document-wide run-property base (default font size etc.)
     dd = root.find(W + 'docDefaults')
     if dd is not None:
@@ -437,6 +511,17 @@ def main_story_omaths(root):
             else:
                 walk(ch)
     walk(root)
+    return out
+
+
+def top_level_tables(node):
+    """The w:tbl elements that are not inside another table or a text box."""
+    out = []
+    for ch in node:
+        if ch.tag == W + 'tbl':
+            out.append(ch)
+        elif ch.tag != W + 'txbxContent':
+            out.extend(top_level_tables(ch))
     return out
 
 
@@ -636,11 +721,74 @@ def para_runs(p, styles, rels, media, eqs=None):
     rawlen = [0]
     hits = []
 
-    def add_text(text, mask, sz, color, ctx=None):
+    def add_text(text, mask, sz, color, ctx=None, mid=False):
+        """Text of a run; a letter with combining marks in it goes in as a
+        picture or as plain letters (see combining_clusters)."""
+        if not text:
+            return
+        if (_MARK_START.match(text) and runs and raw
+                and (not images or images[-1][3] < nchar[0])
+                and runs[-1][0][-1:] == raw[-1][-1:]
+                and not raw[-1][-1:].isspace()):
+            # Word put the mark in a run of its own: take its letter back
+            t0 = runs[-1][0]
+            text = t0[-1] + text
+            mask = runs[-1][1]
+            runs[-1] = (t0[:-1],) + tuple(runs[-1][1:])
+            if not runs[-1][0]:
+                runs.pop()
+            raw[-1] = raw[-1][:-1]
+            rawlen[0] -= 1
+            nchar[0] -= 1
+        done = 0
+        for a, b, kind, plain in combining_clusters(text, ''.join(raw)[-40:]):
+            cl = text[a:b]
+            hit = None
+            if kind == 'mark':
+                if COMB_DIR:
+                    hit = add_combining(cl, mask)
+                if not hit and len(cl) > 1:
+                    continue            # letter stays, marks go (reported)
+            add_plain(text[done:a], mask, sz, color, ctx, mid)
+            if hit:
+                images.append(hit + (nchar[0],))
+            else:
+                runs.append((plain, mask, sz, color))
+                nchar[0] += len(plain)
+            if hit or plain != unicodedata.normalize('NFC', cl):
+                hits.append((len(CHAR_REPORT), rawlen[0]))
+                CHAR_REPORT.append((cl, '(그림)' if hit else plain,
+                                    ctx or ''))
+            raw.append(cl)
+            rawlen[0] += len(cl)
+            done = b
+        add_plain(text[done:], mask, sz, color, ctx, mid)
+
+    def add_combining(cl, mask):
+        """(media target, cx, cy) of the picture of `cl`, or None."""
+        style = mask & (STYLE_BOLD | STYLE_ITALIC | STYLE_SUB | STYLE_SUPER)
+        key = '%s%s:%x' % (COMB_PREFIX, unicodedata.normalize('NFC', cl),
+                           style)
+        if key not in COMB_SIZES:
+            path = os.path.join(COMB_DIR, 'cmb%04d.tif' % len(COMB_SIZES))
+            try:
+                size = combining_tiff(cl, style, path)
+            except Exception as e:
+                size = None
+                WARNINGS.append('결합 문자 %s: 그림으로 바꾸지 못함 (%r)'
+                                % (cl, e))
+            COMB_SIZES[key] = size and (path,) + size
+        if not COMB_SIZES[key]:
+            return None
+        path, w_mm, h_mm = COMB_SIZES[key]
+        media[key] = path
+        return key, w_mm * 36000, h_mm * 36000
+
+    def add_plain(text, mask, sz, color, ctx=None, mid=False):
         if text:
             k0 = len(CHAR_REPORT)
             pos = []
-            clean = sanitize_text(text, CHAR_REPORT, ctx or '', pos)
+            clean = sanitize_text(text, CHAR_REPORT, ctx or '', pos, mid)
             for k, off in zip(range(k0, len(CHAR_REPORT)), pos):
                 hits.append((k, rawlen[0] + off))
             raw.append(text)
@@ -706,7 +854,9 @@ def para_runs(p, styles, rels, media, eqs=None):
         buf = []
 
         def flush():
-            add_text(''.join(buf), mask, sz, color)
+            text = ''.join(buf)
+            add_text(text, mask, sz, color,
+                     mid='～' in text and mid_tilde_font(r, p, styles))
             del buf[:]
         run_children(r, buf, flush)
         flush()
@@ -770,7 +920,7 @@ def para_runs(p, styles, rels, media, eqs=None):
         whole = ''.join(raw)
         for k, off in hits:
             o, r, lab = CHAR_REPORT[k]
-            pre, post = char_context(whole, off)
+            pre, post = char_context(whole, off, n=len(o))
             CHAR_REPORT[k] = (o, r, (lab + pre, post))
     return runs, images, pp
 
@@ -1083,7 +1233,9 @@ CHAR_SUBS = {
     '’': ["'"], '‘': ["'"], 'ʼ': ["'"], '´': ["'"], '`': ["'"],
     '“': ['"'], '”': ['"'], '„': ['"'], '″': ['"'],
     '«': ['≪', '〈'], '»': ['≫', '〉'], '‹': ['〈'], '›': ['〉'],
-    '〜': ['～'], '˜': ['~'], '﹣': ['-'], '−': ['-'],
+    # the editor's 바탕체 draws ～ raised, ~ and ∼ at mid-height (seen on
+    # screen): a raised tilde stays raised, a mid-height one mid-height
+    '〜': ['∼', '~'], '˜': ['～', '~'], '﹣': ['-'], '−': ['-'],
     '⟦': ['〔'], '⟧': ['〕'], '⟪': ['≪'], '⟫': ['≫'],
     '∛': ['√'], '∜': ['√'], '∬': ['∫∫'], '∭': ['∫∫∫'], '∮': ['∫'],
     '⊕': ['(+)'], '⊖': ['(-)'], '⊗': ['(x)'], '⊙': ['(.)'], '⊘': ['(/)'],
@@ -1101,40 +1253,46 @@ CHAR_SUBS = {
 }
 
 
-def char_context(text, off, span=18):
-    """(before, after): the words around text[off] - at most about `span`
+def _codepoints(s):
+    return ' '.join('U+%04X' % ord(c) for c in s)
+
+
+def char_context(text, off, span=18, n=1):
+    """(before, after): the words around the `n` chars at text[off] - at most about `span`
     chars on each side, cut at a space when one is near so words stay
     whole, '…' where the paragraph goes on. The char itself is in neither."""
     t = re.sub(r'\s', ' ', text)
-    a, b = max(0, off - span), min(len(t), off + 1 + span)
+    a, b = max(0, off - span), min(len(t), off + n + span)
     if a > 0:
         sp = t.find(' ', a, off)
         if sp != -1:
             a = sp + 1
     if b < len(t):
-        sp = t.rfind(' ', off + 1, b)
+        sp = t.rfind(' ', off + n, b)
         if sp != -1:
             b = sp
     pre = ('…' if a > 0 else '') + t[a:off]
-    post = t[off + 1:b] + ('…' if b < len(t) else '')
+    post = t[off + n:b] + ('…' if b < len(t) else '')
     return pre, post
 
 
-def sanitize_text(s, report=None, where='', positions=None):
+def sanitize_text(s, report=None, where='', positions=None, mid_tilde=False):
     """Map every char not in the KIPO set to a supported substitute.
     Appends (orig, replacement, context) rows to `report` (or drops the char
     when nothing is mappable), and the char's offset in `s` to `positions`
-    when given. Returns the cleaned string."""
+    when given. mid_tilde: the source font draws '～' at mid-height (see
+    MID_TILDE_FONTS), so it becomes '∼'. Returns the cleaned string."""
     allowed = kipo_chars()
     if allowed is None:
         return s
     out = []
     for i, ch in enumerate(s):
-        if ch in allowed or ch in '\t':
+        to_mid = mid_tilde and ch == '～'
+        if (ch in allowed or ch in '\t') and not to_mid:
             out.append(ch)
             continue
         repl = None
-        for cand in CHAR_SUBS.get(ch, ()):
+        for cand in (('∼', '~') if to_mid else CHAR_SUBS.get(ch, ())):
             if all(c in allowed for c in cand):
                 repl = cand
                 break
@@ -1146,6 +1304,212 @@ def sanitize_text(s, report=None, where='', positions=None):
                 positions.append(i)
         out.append(repl)
     return ''.join(out)
+
+
+# --- letters with a combining mark (x + U+0303) typed as text ---------------
+# KIPO's set has no combining marks, so a typed "x̃" came out as a plain "x".
+# On (COMBINING_TIFF), letter and marks together become one small inline G4
+# TIFF. No Word is needed: Pillow draws it while the paragraphs are read, i.e.
+# after render_objects() has done the equations and then the tables.
+COMBINING_TIFF = True
+COMB_DIR = None             # where the TIFFs go; None = no pictures (off, or
+                            # a flat document, whose images are not inline)
+COMB_PT = 12                # NKEditor's body text
+COMB_SIZES = {}             # target -> (tif, w_mm, h_mm), None = cannot draw
+COMB_PREFIX = '@cmb:'       # pseudo media target, like '@eq'
+_MARKS = '\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20f0\ufe20-\ufe2f'
+_MARK_START = re.compile('[%s]+' % _MARKS)
+_CLUSTER = re.compile('[^\\s%s][%s]+|[^\\W\\d_]' % (_MARKS, _MARKS))
+COMB_FONTS = {              # by (bold, italic); the rest fill missing glyphs
+    (0, 0): 'times.ttf', (1, 0): 'timesbd.ttf',
+    (0, 1): 'timesi.ttf', (1, 1): 'timesbi.ttf'}
+COMB_FALLBACK = (('cambria.ttc', 1), ('cambria.ttc', 0), ('seguisym.ttf', 0),
+                 ('malgun.ttf', 0))
+
+
+def _is_latin(c):
+    return unicodedata.category(c)[0] == 'L' and \
+        unicodedata.name(c, '').startswith('LATIN')
+
+
+def combining_clusters(text, left=''):
+    """Letters with combining marks in `text` that the KIPO set lacks:
+    [(start, end, kind, plain)]. kind 'text': `plain` says the same in KIPO
+    chars (one precomposed char, or the base letters of an ordinary word:
+    Poincaré -> Poincare); 'mark': a symbol of its own (x̃, ã), whose marks
+    carry meaning. `left`: the text before `text` in the paragraph."""
+    allowed = kipo_chars()
+    if allowed is None:
+        return []
+    out = []
+    for m in _CLUSTER.finditer(text):
+        cl = m.group(0)
+        if len(cl) == 1 and (cl in allowed or cl in CHAR_SUBS):
+            continue
+        nfc = unicodedata.normalize('NFC', cl)
+        if len(nfc) == 1 and nfc in allowed:
+            out.append((m.start(), m.end(), 'text', nfc))
+            continue
+        nfd = unicodedata.normalize('NFD', cl)
+        base, marks = nfd[0], nfd[1:]
+        if not marks or not _MARK_START.fullmatch(marks):
+            continue                    # no marks: not ours (Hangul, CJK)
+        kind = 'mark'
+        if len(nfc) == 1 and _is_latin(base) and base in allowed:
+            # inside a word of 3+ letters it is spelling, not a symbol
+            a, b = m.start(), m.end()
+            before = left + text[:a]
+            n = 1
+            for seq in (reversed(before), text[b:]):
+                for c in seq:
+                    if _MARK_START.match(c):
+                        continue
+                    if not _is_latin(c):
+                        break
+                    n += 1
+            if n >= 3:
+                kind = 'text'
+        out.append((m.start(), m.end(), kind, base))
+    return out
+
+
+_COMB_FONT_CACHE = {}
+
+
+def _comb_glyph(ch, px, bold, italic):
+    """Ink of one char as (mask image, top offset from the baseline), from
+    the first font that has it; None when none has."""
+    from PIL import ImageDraw, ImageFont
+    fdir = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'Fonts')
+    for name, idx in ((COMB_FONTS[(bold, italic)], 0),) + COMB_FALLBACK:
+        key = (name, idx, px)
+        if key not in _COMB_FONT_CACHE:
+            try:
+                _COMB_FONT_CACHE[key] = ImageFont.truetype(
+                    os.path.join(fdir, name), px, index=idx,
+                    layout_engine=ImageFont.Layout.BASIC)
+            except (OSError, ValueError):
+                _COMB_FONT_CACHE[key] = None
+        font = _COMB_FONT_CACHE[key]
+        if font is None:
+            continue
+
+        def ink(c):
+            im = Image.new('L', (px * 4, px * 4))
+            ImageDraw.Draw(im).text((px * 2, px * 2), c, font=font, fill=255,
+                                    anchor='ls')
+            bb = im.getbbox()
+            return (im.crop(bb), bb[1] - px * 2) if bb else None
+        got, missing = ink(ch), ink('\U0010fffd')
+        if got is None or (missing and got[1] == missing[1] and
+                           got[0].size == missing[0].size and
+                           got[0].tobytes() == missing[0].tobytes()):
+            continue
+        return got
+    return None
+
+
+def _comb_letter(tgt):
+    """'x̃' of the media target '@cmb:x̃:<style>'."""
+    return tgt[len(COMB_PREFIX):].rsplit(':', 1)[0]
+
+
+def unpicture_marks(runs, marks):
+    """`runs` with the bare letter back in place of each picture in `marks`;
+    the report rows of this paragraph then say the letter, not a picture."""
+    out, off = [], 0
+    todo = sorted(marks, key=lambda i: i[3])
+    for r in list(runs) + [('', 0, -1, -1)]:
+        text, k = r[0], 0
+        end = off + len(text)
+        while todo and (todo[0][3] < end or r[0] == ''):
+            cl = _comb_letter(todo[0][0])
+            at = max(k, todo[0][3] - off)
+            out.append((text[k:at],) + tuple(r[1:]))
+            out.append((unicodedata.normalize('NFD', cl)[0],) + tuple(r[1:]))
+            k = at
+            todo.pop(0)
+        out.append((text[k:],) + tuple(r[1:]))
+        off = end
+    out = [r for r in out if r[0]]
+    whole = ''.join(r[0] for r in out)
+    for k, (o, rp, ctx) in enumerate(CHAR_REPORT):
+        if rp != '(그림)' or not isinstance(ctx, tuple):
+            continue
+        base = unicodedata.normalize('NFD', o)[0]
+        near = ''.join(c for c in unicodedata.normalize(
+            'NFD', ctx[0] + base + ctx[1]) if not _MARK_START.match(c))
+        flat = unicodedata.normalize('NFD', whole)
+        if near.replace('…', '') in flat:
+            CHAR_REPORT[k] = (o, base, ctx)
+    return out
+
+
+def combining_tiff(cluster, mask, path):
+    """Draw a letter with its marks as a 1-bit 300dpi G4 TIFF of body-text
+    size. Marks are centred over (under, across) the letter's ink. The canvas
+    is whole mm, as the KIPO XML states sizes, so nothing gets stretched; the
+    baseline is its lower edge, where the editor stands an inline picture.
+    Returns (w_mm, h_mm), or None when a glyph is missing or a mark is of a
+    kind not handled (double-width marks, enclosing circles)."""
+    from PIL import ImageChops
+    ss = 4                              # drawn 4x, then reduced
+    small = mask & (STYLE_SUB | STYLE_SUPER)
+    em = COMB_PT * G4_DPI / 72.0 * (0.65 if small else 1)
+    px = int(round(em * ss))
+    bold = 1 if mask & STYLE_BOLD else 0
+    italic = 1 if mask & STYLE_ITALIC else 0
+    nfd = unicodedata.normalize('NFD', cluster)
+    base = nfd[0]
+    above = [c for c in nfd[1:] if unicodedata.combining(c) == 230]
+    if base in 'ij' and above:
+        base = {'i': '\u0131', 'j': '\u0237'}[base]     # the mark takes the dot
+    g = _comb_glyph(base, px, bold, italic)
+    if g is None:
+        return None
+    gap = int(px * 0.08)
+    parts = [(g[0], -g[0].size[0] / 2.0, g[1])]         # (ink, left, top)
+    top, bottom = g[1], g[1] + g[0].size[1]
+    # a slanted letter's top lies right of its middle
+    lean = px * 0.05 if italic else 0
+    for c in nfd[1:]:
+        ccc = unicodedata.combining(c)
+        mk = _comb_glyph(c, px, 0, 0)
+        if mk is None or ccc not in (1, 202, 220, 230):
+            return None
+        w, h = mk[0].size
+        if ccc == 230:
+            y = top - gap - h
+            top = y
+            parts.append((mk[0], lean - w / 2.0, y))
+        elif ccc == 1:
+            y = (g[1] * 2 + g[0].size[1]) / 2.0 - h / 2.0
+            parts.append((mk[0], -w / 2.0, y))
+            top, bottom = min(top, y), max(bottom, y + h)
+        else:
+            y = bottom + (gap if ccc == 220 else 0)
+            bottom = y + h
+            parts.append((mk[0], -lean - w / 2.0, y))
+    x0 = min(x for _i, x, _y in parts)
+    x1 = max(x + i.size[0] for i, x, _y in parts)
+    floor = max(bottom, 0)
+    if mask & STYLE_SUPER:
+        floor += px * 0.55              # white below: lifts the letter
+    mm = G4_DPI * ss / 25.4
+    w_mm = max(1, int(-(-((x1 - x0) / mm + 0.2) // 1)))
+    h_mm = max(1, int(-(-((floor - top) / mm + 0.1) // 1)))
+    W_, H_ = int(round(w_mm * mm)), int(round(h_mm * mm))
+    ink = Image.new('L', (W_, H_))
+    dx = (W_ - (x1 - x0)) / 2.0 - x0
+    for im, x, y in parts:
+        layer = Image.new('L', (W_, H_))
+        layer.paste(im, (int(round(x + dx)), int(round(H_ - floor + y))))
+        ink = ImageChops.lighter(ink, layer)
+    size = (int(round(w_mm * G4_DPI / 25.4)), int(round(h_mm * G4_DPI / 25.4)))
+    out = ink.resize(size, Image.LANCZOS).point(
+        lambda v: 0 if v > 110 else 255, '1')
+    out.save(path, 'TIFF', compression='group4', dpi=(G4_DPI, G4_DPI))
+    return w_mm, h_mm
 
 
 CHAR_REPORT = []          # (orig, replacement, context) rows; context is
@@ -1174,7 +1538,7 @@ def write_charset_docx(path, warnings, rows, notes=(), tables=()):
            '</w:tr>')
     for orig, repl, ctx in rows:
         cells = [_w_text(c) for c in
-                 ('U+%04X' % ord(orig), orig, repl or '(삭제)')]
+                 (_codepoints(orig), orig, repl or '(삭제)')]
         if isinstance(ctx, tuple):
             # the original char, red and bold, between its neighbours
             cells.append(_w_text(ctx[0]) +
@@ -1677,6 +2041,9 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
         runs, images, pp = work[k_]
         k_ += 1
         text = ''.join(r[0] for r in runs)
+        # a combining-mark letter is text that happens to be a picture: it
+        # must not make its paragraph a drawing or an item's picture
+        marks = [i for i in images if i[0].startswith(COMB_PREFIX)]
         sec = canon_xml_section(text, en)
         blk = (pp or {}).get('table')
         if obj_pending[0] and obj_pending[0][0] == 'tables':
@@ -1688,7 +2055,7 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
                 del obj_buf[:]
                 table_item(num, blk)
                 continue
-            if (sec is None and text.strip() and not images
+            if (sec is None and text.strip() and len(marks) == len(images)
                     and len(obj_buf) < TBL_CAPTION_MAX
                     and not TBL_LABEL.match(text.strip())
                     and not OBJ_HEAD.match(text.strip())):
@@ -1827,6 +2194,18 @@ def build_patent_xml(src, paras, outdir, imgfiles, xml_name='spec.xml',
             container = None
             runs = strip_lead(runs, mclaim.end())
             text = text[mclaim.end():]
+            images = [(t, cx, cy, max(0, q - mclaim.end()))
+                      for t, cx, cy, q in images]
+        if marks and cur in ('title', 'figure', 'absfig', ''):
+            # no inline picture can stand here: the letter without its mark
+            if cur == 'title':
+                WARNINGS.append(
+                    '【발명의 명칭】에는 그림을 넣을 수 없어 결합 문자의 부호가 '
+                    '빠짐: %s - 명칭을 직접 확인하세요' % ', '.join(
+                        dict.fromkeys(_comb_letter(i[0]) for i in marks)))
+            runs = unpicture_marks(runs, marks)
+            text = ''.join(r[0] for r in runs)
+            images = [i for i in images if i not in marks]
         if cur == 'figure' and cur_fig is not None:
             cur_fig['imgs'].extend(images)
         elif cur == 'claim' and cur_claim is not None:
@@ -2555,6 +2934,8 @@ ASIS_NOT_BW = []              # with conversion off: gray/color images kept
 
 def _img_label(tgt):
     """Short name of a media target for reports ('image3.png', '수식 7')."""
+    if tgt.startswith(COMB_PREFIX):
+        return '결합 문자 ' + _comb_letter(tgt)
     if tgt.startswith('@eq'):
         return '수식 ' + tgt[3:]
     if tgt.startswith('@tbl'):
@@ -3203,6 +3584,9 @@ def render_objects(src, imgdir, tables=True):
             xml = zf.read('word/document.xml')
         root = ET.fromstring(xml)
         n_math = len(main_story_omaths(root))
+        # equations in a table that becomes a picture come with the table
+        n_intbl = sum(len(main_story_omaths(t)) for t in
+                      top_level_tables(root)) if tables else 0
         n_tbl = (xml.count(b'<w:tbl>') + xml.count(b'<w:tbl ')) if tables else 0
         if n_math == 0 and n_tbl == 0:
             return empty
@@ -3271,13 +3655,16 @@ def render_objects(src, imgdir, tables=True):
 
         last_err = ''
         eqs, tbls, e_expect, t_expect = {}, {}, None, None
+        e_intbl = 0
         tcut = []               # (ordinal, mm): a row Word could not draw whole
         # Word renders ~1 object per 5-10 s on a long spec (e.g. 148
         # equations + 25 tables); a flat 600 s cut it off mid-way, and every
         # retry left another hidden WINWORD behind
         limit = max(600, 15 * (n_math + n_tbl) + 120)
         what = ', '.join(s for s in (
-            '수식 %d개' % n_math if n_math else '',
+            '수식 %d개%s' % (n_math - n_intbl, ' (표 안의 %d개는 표와 함께)'
+                             % n_intbl if n_intbl else '')
+            if n_math else '',
             '표 %d개' % n_tbl if n_tbl else '') if s)
         print('Word로 %s를 그림으로 변환합니다 (개수가 많으면 몇 분 걸림)' % what,
               flush=True)
@@ -3285,11 +3672,14 @@ def render_objects(src, imgdir, tables=True):
         # EQRENDER_TABLES already in the environment wins
         env = dict(os.environ)
         env.setdefault('EQRENDER_TABLES', TABLE_METHOD)
+        if not tables:
+            env['EQRENDER_SKIP_TBL'] = '1'
         for attempt in range(4):
             try:
                 r = run_with_progress([EQRENDER, word_copy(src), imgdir],
                                       limit,
-                                      imgdir, n_math, n_tbl, env=env)
+                                      imgdir, n_math - n_intbl, n_tbl,
+                                      env=env)
                 last_err = (r.stderr or r.stdout or '').strip()[-300:]
                 eqs = read_map('eqmap.tsv', 'eq')
                 tbls = read_tblmap()
@@ -3303,6 +3693,8 @@ def render_objects(src, imgdir, tables=True):
                 if m:
                     e_total = int(m.group(1))
                     e_expect = e_total - int(m.group(2))
+                m = re.search(r'EQINTABLES pictured=(\d+)', r.stdout or '')
+                e_intbl = int(m.group(1)) if m else 0
                 m = re.search(r'TBLSUMMARY toplevel=(\d+) skipped=(\d+) '
                               r'rendered=(\d+)', r.stdout or '')
                 if m:
@@ -3338,7 +3730,10 @@ def render_objects(src, imgdir, tables=True):
             print('WARNING: object render incomplete (%s)' % last_err,
                   file=sys.stderr)
         if eqs:
-            print('equations: rendered %d/%d to TIFF' % (len(eqs), n_math))
+            print('equations: rendered %d/%d to TIFF%s' % (
+                len(eqs), n_math if e_expect is None else e_expect,
+                ' (표 그림 안의 %d개는 따로 만들지 않음)' % e_intbl
+                if e_intbl else ''))
         shaded = cut_up = 0
         for k, parts in list(tbls.items()):
             # EqRender leaves tables in gray and as tall as they are: cut a
@@ -3431,7 +3826,8 @@ def render_objects(src, imgdir, tables=True):
             WARNINGS.append('수식 렌더링 실패(%s) — %d개 수식이 선형 텍스트로 '
                             '변환됨. Word의 대화상자/팝업을 모두 닫고 다시 '
                             '변환하세요.'
-                            % (last_err, n_math - len(eqs)))
+                            % (last_err, (n_math if e_expect is None else e_expect)
+                               - len(eqs)))
         if t_expect and len(tbls) < t_expect:
             WARNINGS.append('표 렌더링 실패(%s) — %d개 표가 텍스트 나열로 '
                             '변환됨' % (last_err, t_expect - len(tbls)))
@@ -4117,6 +4513,10 @@ def convert_one(src, dst, kind=None):
                      and kind in ('spec', 'pct', 'pct_en'))
     if NATIVE_TABLES:
         print('tables: 표를 표로 넣음 (그림으로 바꾸지 않음)')
+    global COMB_DIR
+    COMB_SIZES.clear()
+    COMB_DIR = (imgdir if COMBINING_TIFF and HAVE_PIL and kind != 'flat'
+                else None)
     eqs, tbls = render_objects(src, imgdir, tables=(
         kind != 'opinion' and not NATIVE_TABLES))
     if kind == 'opinion':
@@ -4173,13 +4573,17 @@ def convert_one(src, dst, kind=None):
                 for orig, repl, ctx in CHAR_REPORT:
                     if isinstance(ctx, tuple):
                         ctx = '%s[%s]%s' % (ctx[0], orig, ctx[1])
-                    f.write('U+%04X %r -> %r   %s\n' %
-                            (ord(orig), orig, repl or '(삭제)', ctx))
+                    f.write('%s %r -> %r   %s\n' %
+                            (_codepoints(orig), orig, repl or '(삭제)', ctx))
         subs = sum(1 for _o, r, _c in CHAR_REPORT if r)
         drops = len(CHAR_REPORT) - subs
         print('review: %d warnings, %d substituted, %d dropped — %s'
               % (len(WARNINGS), subs, drops, rep), file=sys.stderr)
 
+    n_comb = sum(1 for _o, rp, _c in CHAR_REPORT if rp == '(그림)')
+    if n_comb:
+        print('combining: 결합 문자 %d곳을 그림으로 넣음 (%d종)'
+              % (n_comb, sum(1 for v in COMB_SIZES.values() if v)))
     write_report()
     n_warn = len(WARNINGS)
     n_notes = len(TBL_NOTES)
@@ -4347,7 +4751,13 @@ def main():
     # the Explorer right-click wrapper passes this: its console closes on its
     # own after a successful conversion, which hid every review failure
     pause_on_review = '--pause-on-review-error' in sys.argv[1:]
-    global IMAGE_CONVERT, MAKE_REVIEW, TABLE_MODE
+    global IMAGE_CONVERT, MAKE_REVIEW, TABLE_MODE, COMBINING_TIFF
+    # like the tables: the window's last choice unless an option says so
+    COMBINING_TIFF = gui_setting('combining', '1') != '0'
+    if '--combining-tiff' in sys.argv[1:]:
+        COMBINING_TIFF = True
+    if '--no-combining-tiff' in sys.argv[1:]:
+        COMBINING_TIFF = False
     # 표를 그림으로(image) / 표로(table): --tables=, else what the window
     # last saved (so the right-click menu follows it), else image
     TABLE_MODE = gui_setting('tables', 'image')
@@ -4375,6 +4785,8 @@ def main():
               'G4 TIFF로 바꾸지 않고 원래 형식대로 넣음 (국내 출원 컬러 그림)')
         print('  --tables=image|table  표를 그림으로(image, 기본) 또는 실제 표로'
               '(table) 넣음. 생략하면 창 프로그램에서 마지막으로 고른 값')
+        print('  --combining-tiff | --no-combining-tiff  글자로 입력한 결합 문자'
+              '(x̃ 등)를 그림으로 넣음 | 부호를 뺌. 생략하면 창 프로그램의 값')
         print('  --no-review  검토 파일(.rtf/.compare.docx)을 만들지 않음')
         print('  --nk-visible  NKEditor를 숨기지 않고 화면에 띄워 실행')
         print('  --log-dir=DIR  실행 로그(NKEditor 자동화 단계 포함)를 '

@@ -298,6 +298,15 @@ folder is enough to install it on another PC.
   cut off fraction denominators and numerator tops. EqRender clears
   that flag on the equation EMF's text records and grows the picture
   frame to cover all baselines before rasterizing (tables untouched).
+  Order: the equations outside tables, then the tables, then the
+  equations of any table that failed to render (its cells are flattened
+  to text, so they are needed after all; drawn from a freshly opened
+  copy, because the table step changes page size and tables). Equations
+  inside a table that became a picture are not drawn on their own. A
+  table with tracked deletions is never a picture, so its equations go
+  with the first group. `EQRENDER_SKIP_TBL=1` (set for 표로 넣기 and
+  의견서): no table pictures, every equation. `EQRENDER_FAIL_TBL=n` makes
+  table n fail, for tests.
   Equation images are keyed by their index in Word's `doc.OMaths`
   (`eqNNNN.tif`), and `docx2hlt.py` numbers the `m:oMath` elements the
   same way (`main_story_omaths`: document order, main story, inside
@@ -691,6 +700,30 @@ survive a CP949-encoded `.hlt`.
   (`CHAR_SUBS` in `docx2hlt.py`: `‖`→`∥`, `≈`→`≒`, `—`→`―`, `•`→`·`,
   `°`→`˚`, `µ`→`μ`, circled numerals →`(N)`, zero-width chars dropped,
   …). Unmappable chars are dropped rather than silently becoming `?`.
+- Tildes keep their height. NKEditor's 바탕체 draws `～` (U+FF5E) raised
+  and `~` / `∼` at mid-height (checked on screen), so `˜`→`～` and
+  `〜`→`∼`. `～` itself depends on the source font: when the run's East
+  Asian font draws it at mid-height (`MID_TILDE_FONTS`: 맑은 고딕,
+  함초롬, 한컴, Noto) it becomes `∼`; in 바탕, 굴림, 돋움, 궁서, HY and
+  unlisted fonts it stays.
+- Letters with a combining mark typed as text (`x` + U+0303, or a
+  precomposed `ã` that stands alone) become one small inline G4 TIFF
+  (`combining_clusters`, `combining_tiff`; option `--combining-tiff` /
+  `--no-combining-tiff`, else `combining=` in gui.ini, default on).
+  - Order: `render_objects` first has Word draw equations and tables
+    (see `EqRender.exe`); the combining letters are drawn by Pillow
+    afterwards, while `parse_docx` reads the paragraphs in document order.
+    Letters inside equations and picture tables are already pixels.
+  - Whole-mm canvas (the XML's he/wi are whole mm), 12 pt Times New Roman,
+    baseline at the lower edge; bold, italic, sub- and superscript kept.
+  - In a Latin word of 3+ letters an accent is spelling: Poincaré →
+    Poincare. Off, or a glyph / mark kind that cannot be drawn: the bare
+    letter stays.
+  - No picture in 【발명의 명칭】 (letter kept, warning) or in a flat
+    document (its images are not inline).
+  - Report rows say `(그림)`. In the compare doc Word tracks only the
+    deleted letter; `DocCmp.MarkCombiningPictures` marks the picture next
+    to it as inserted. Cells of real tables are not compared.
 - Whenever a substitution/drop happens, a review file
   `<name>.charset.docx` (a Word table: 코드포인트 | 원본 | 치환 | 문맥)
   is written next to the output. 문맥 is the original (pre-substitution)
